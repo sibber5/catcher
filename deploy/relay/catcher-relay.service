@@ -1,0 +1,41 @@
+[Unit]
+Description=Catcher Transit Relay Daemon
+After=network-online.target
+Wants=network-online.target
+# StartLimit* MUST stay in [Unit] (systemd ignores/warns if placed in [Service]).
+StartLimitBurst=5
+StartLimitIntervalSec=60s
+
+[Service]
+User=catcher-relay
+Group=catcher-relay
+# Enforce `chown root:root /etc/catcher-relay/secrets.env && chmod 0600 /etc/catcher-relay/secrets.env`.
+# systemd PID 1 reads EnvironmentFile= before dropping privileges to User=catcher-relay,
+# keeping secrets unreadable even by a compromised relay process.
+# Operators running ad-hoc spike1-probe checks must use sudo or a separate 0600 operator env file.
+EnvironmentFile=/etc/catcher-relay/secrets.env
+Environment=GOMEMLIMIT=256MiB
+Environment=GOGC=100
+MemoryMax=384M
+OOMScoreAdjust=-500
+CPUWeight=200
+Nice=-5
+ExecStart=/usr/local/bin/catcher-relay --sink=https
+# Pre-Hetzner 24h soak-test override (use instead of the line above):
+# ExecStart=/usr/local/bin/catcher-relay --sink=discard
+Restart=on-failure
+RestartSec=5s
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+NoNewPrivileges=true
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_INET AF_INET6
+LockPersonality=true
+MemoryDenyWriteExecute=true
+RestrictNamespaces=true
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

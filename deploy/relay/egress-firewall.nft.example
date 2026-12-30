@@ -1,0 +1,50 @@
+# Isolated per-UID egress firewall for catcher-relay.
+#
+# Installation:
+#   1. Create the system user FIRST (nft fails if UID "catcher-relay" does not exist):
+#        sudo useradd --system --no-create-home --shell /usr/sbin/nologin catcher-relay
+#   2. Copy this file to /etc/nftables.d/catcher-relay-egress.nft and replace
+#      <MOT_SIRI_DEST_IP> with the approved MOT SIRI destination IPv4 address.
+#   3. Validate and load:
+#        sudo nft -c -f /etc/nftables.d/catcher-relay-egress.nft
+#        sudo nft -f /etc/nftables.d/catcher-relay-egress.nft
+#   4. Enable catcher-relay-egress-nft.service for reboot persistence.
+#      For fail-closed boot enforcement when plain HTTP :8081 is used, optionally
+#      add /etc/systemd/system/catcher-relay.service.d/egress-nft.conf containing:
+#        [Unit]
+#        Requires=catcher-relay-egress-nft.service
+#   5. Inspect rules and drop counters:
+#        sudo nft list table inet catcher_relay_egress
+#
+# WARNING: Do NOT blindly enable or overwrite Ubuntu's default /etc/nftables.conf,
+# which begins with `flush ruleset` and can wipe UFW, Docker, or OCI firewall rules
+# on a shared host. This file uses an isolated table-reset preamble instead, making
+# it safe to re-run `nft -f` after @mot_siri_ips edits without duplicating rules.
+
+table inet catcher_relay_egress
+delete table inet catcher_relay_egress
+
+table inet catcher_relay_egress {
+    set mot_siri_ips {
+        type ipv4_addr
+        elements = { <MOT_SIRI_DEST_IP> }
+    }
+
+    chain output {
+        type filter hook output priority filter; policy accept;
+        meta skuid "catcher-relay" jump catcher_relay_out
+    }
+
+    chain catcher_relay_out {
+        # Allow loopback first (preserves 127.0.0.53 systemd-resolved DNS and /healthz).
+        oifname "lo" accept
+        ct state established,related accept
+        # MOT plain-HTTP SIRI endpoint (add IP/port rules here if GTFS-RT Service Alerts
+        # also lacks TLS on a separate host/port).
+        ip daddr @mot_siri_ips tcp dport 8081 accept
+        tcp dport 443 accept
+        udp dport 53 accept
+        tcp dport 53 accept
+        counter drop
+    }
+}

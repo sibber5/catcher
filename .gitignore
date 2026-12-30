@@ -1,0 +1,15 @@
+# Local operator configuration, live IPs, and secrets (never commit)
+.local/
+*.local.env
+*.secret
+
+# Local worktrees and superpowers execution scratch
+.worktrees/
+.superpowers/
+
+# Go relay build and test artifacts
+services/relay/bin/
+*.out
+coverage.html
+*.test
+

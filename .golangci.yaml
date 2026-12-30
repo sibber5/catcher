@@ -1,0 +1,124 @@
+version: "2"
+
+run:
+  timeout: 5m
+  tests: true
+
+issues:
+  max-issues-per-linter: 0
+  max-same-issues: 0
+
+linters:
+  default: none
+  enable:
+    # Correctness & Bug Detection
+    - govet
+    - staticcheck
+    - unused
+    - ineffassign
+    - errcheck
+    - errorlint
+    - nilerr
+    - nilnil
+    - nilnesserr
+    - exhaustive
+    - forcetypeassert
+    - copyloopvar
+    - durationcheck
+    - makezero
+    - reassign
+    - protogetter
+
+    # Security, Resource & Context Safety
+    - gosec
+    - bidichk
+    - asciicheck
+    - bodyclose
+    - noctx
+    - contextcheck
+    - containedctx
+    - fatcontext
+    - canonicalheader
+    - nosprintfhostport
+    - forbidigo
+    - depguard
+
+    # Modernization, Style & Testing
+    - modernize
+    - intrange
+    - unconvert
+    - prealloc
+    - revive
+    - sloglint
+    - nolintlint
+    - thelper
+    - usetesting
+    - tparallel
+    - goheader
+
+  exclusions:
+    rules:
+      - path: '(.+)_test\.go'
+        linters:
+          - prealloc
+
+  settings:
+    govet:
+      enable-all: true
+      disable:
+        - fieldalignment
+    staticcheck:
+      checks:
+        - all
+        - "-ST1000"
+    errcheck:
+      check-type-assertions: true
+      check-blank: true
+    exhaustive:
+      check:
+        - switch
+        - mapliteral
+      default-signifies-exhaustive: false
+    forbidigo:
+      analyze-types: true
+      forbid:
+        - pattern: '^http\.(DefaultClient|DefaultTransport|Get|Post|PostForm|Head)$'
+          pkg: '^net/http$'
+          msg: "Use netbind-constructed clients/transports to enforce LocalAddr and TLS guards."
+        - pattern: '^fmt\.Print(f|ln)?$'
+          pkg: '^fmt$'
+          msg: "Use slog or explicit io.Writer fmt.Fprint* instead of stdout printing."
+        - pattern: '^print(ln)?$'
+          msg: "Do not use builtin print/println functions."
+    depguard:
+      rules:
+        main:
+          list-mode: lax
+          deny:
+            - pkg: "github.com/golang/protobuf"
+              desc: "Use google.golang.org/protobuf instead of legacy github.com/golang/protobuf."
+            - pkg: "math/rand$"
+              desc: "Use math/rand/v2 instead of legacy math/rand."
+            - pkg: "io/ioutil$"
+              desc: "Use os or io equivalents instead of deprecated io/ioutil."
+            - pkg: "github.com/pkg/errors"
+              desc: "Use standard library errors package with fmt.Errorf %w wrapping."
+    sloglint:
+      no-global: "all"
+      static-msg: true
+      no-mixed-args: true
+      key-naming-case: "snake"
+    nolintlint:
+      require-explanation: true
+      require-specific: true
+    goheader:
+      template: |-
+        Copyright Contributors to the Catcher project
+        SPDX-License-Identifier: MPL-2.0
+
+formatters:
+  enable:
+    - gofumpt
+  settings:
+    gofumpt:
+      extra-rules: true

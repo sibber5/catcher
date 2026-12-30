@@ -1,0 +1,357 @@
+// Copyright Contributors to the Catcher project
+// SPDX-License-Identifier: MPL-2.0
+
+package alerts
+
+import (
+	"crypto/sha256"
+	"errors"
+	"fmt"
+	"regexp"
+	"strings"
+	"unicode"
+
+	"github.com/MobilityData/gtfs-realtime-bindings/golang/gtfs"
+	"google.golang.org/protobuf/proto"
+)
+
+const (
+	// DefaultMaxFixtures is the default cap on exported sanitized alert fixtures.
+	DefaultMaxFixtures = 30
+
+	redactedPhone = "<REDACTED_PHONE>"
+	redactedEmail = "<REDACTED_EMAIL>"
+
+	langHebrew  = "he"
+	langArabic  = "ar"
+	langEnglish = "en"
+	langOther   = "other"
+)
+
+var (
+	emailRegexp = regexp.MustCompile(`(?i)[a-z0-9._%+\-]+@[a-z0-9.\-]+\.[a-z]{2,}`)
+	phoneRegexp = regexp.MustCompile(`(?:\+[1-9]\d{0,2}[-.\s]?\(?\d{1,4}\)?(?:[-.\s]?\d{2,4}){2,3}\b|\b0(?:[23489]|[57]\d)[-.\s]?\d{3}[-.\s]?\d{4}\b|\b1[-.\s]?[78]00(?:[-.\s]?\d{2,3}){2,3}\b|\(\d{2,3}\)[-.\s]?\d{3}[-.\s]?\d{4}\b|\b\d{3}[-.\s]\d{3}[-.\s]\d{4}\b)`)
+)
+
+// AuditSummary reports GTFS-RT Service Alerts informed_entity completeness
+// statistics and language breakdown for a single feed snapshot.
+type AuditSummary struct {
+	TotalAlerts             int
+	WithRouteID             int
+	WithStopID              int
+	MissingRouteID          int
+	MissingStopID           int
+	MissingBothRouteAndStop int
+	PctMissingRouteID       float64
+	PctMissingStopID        float64
+	PctTextOnly             float64
+	LanguageCounts          map[string]int
+	FeedTimestamp           uint64
+}
+
+// SanitizedAlert represents a PII-scrubbed GTFS-RT Service Alert fixture.
+type SanitizedAlert struct {
+	ID              string
+	HeaderText      string
+	DescriptionText string
+	Language        string
+	RouteIDs        []string
+	StopIDs         []string
+	ActivePeriods   [][2]uint64
+	Cause           string
+	Effect          string
+}
+
+// AuditFeed decodes a GTFS-RT FeedMessage protobuf payload, computes
+// informed_entity completeness and language metrics, scrubs phone numbers and
+// email addresses from alert text, and exports up to maxFixtures unique alert
+// fixtures (defaulting to DefaultMaxFixtures when maxFixtures == 0, prioritizing
+// Hebrew alerts).
+func AuditFeed(rawProtobuf []byte, maxFixtures int) (AuditSummary, []SanitizedAlert, error) {
+	if maxFixtures < 0 {
+		return AuditSummary{}, nil, errors.New("alerts: maxFixtures must not be negative")
+	}
+	if maxFixtures == 0 {
+		maxFixtures = DefaultMaxFixtures
+	}
+
+	var feed gtfs.FeedMessage
+	if err := proto.Unmarshal(rawProtobuf, &feed); err != nil {
+		return AuditSummary{}, nil, fmt.Errorf("alerts: unmarshal GTFS-RT feed: %w", err)
+	}
+
+	summary := AuditSummary{
+		LanguageCounts: make(map[string]int),
+		FeedTimestamp:  feed.GetHeader().GetTimestamp(),
+	}
+
+	seenHashes := make(map[[32]byte]struct{})
+	capHint := min(maxFixtures, len(feed.GetEntity()))
+	hebrewFixtures := make([]SanitizedAlert, 0, capHint)
+	otherFixtures := make([]SanitizedAlert, 0, capHint)
+
+	for _, entity := range feed.GetEntity() {
+		if entity == nil || entity.GetIsDeleted() {
+			continue
+		}
+		alert := entity.GetAlert()
+		if alert == nil {
+			continue
+		}
+
+		summary.TotalAlerts++
+
+		routeIDs, stopIDs := extractEntitySelectors(alert.GetInformedEntity())
+		hasRoute := len(routeIDs) > 0
+		hasStop := len(stopIDs) > 0
+
+		if hasRoute {
+			summary.WithRouteID++
+		} else {
+			summary.MissingRouteID++
+		}
+		if hasStop {
+			summary.WithStopID++
+		} else {
+			summary.MissingStopID++
+		}
+		if !hasRoute && !hasStop {
+			summary.MissingBothRouteAndStop++
+		}
+
+		headerRaw, headerLang := extractPreferredTranslation(alert.GetHeaderText())
+		descRaw, descLang := extractPreferredTranslation(alert.GetDescriptionText())
+
+		headerScrubbed := scrubPII(headerRaw)
+		descScrubbed := scrubPII(descRaw)
+		lang := classifyLanguage(headerScrubbed, descScrubbed, headerLang, descLang)
+		summary.LanguageCounts[lang]++
+
+		hash := sha256.Sum256([]byte(normalizeForHash(headerScrubbed, descScrubbed)))
+		if _, dup := seenHashes[hash]; dup {
+			continue
+		}
+		seenHashes[hash] = struct{}{}
+
+		fixture := SanitizedAlert{
+			ID:              entity.GetId(),
+			HeaderText:      headerScrubbed,
+			DescriptionText: descScrubbed,
+			Language:        lang,
+			RouteIDs:        routeIDs,
+			StopIDs:         stopIDs,
+			ActivePeriods:   extractActivePeriods(alert),
+			Cause:           alert.GetCause().String(),
+			Effect:          alert.GetEffect().String(),
+		}
+
+		if lang == langHebrew {
+			if len(hebrewFixtures) < maxFixtures {
+				hebrewFixtures = append(hebrewFixtures, fixture)
+			}
+		} else if len(otherFixtures) < maxFixtures {
+			otherFixtures = append(otherFixtures, fixture)
+		}
+	}
+
+	if summary.TotalAlerts > 0 {
+		total := float64(summary.TotalAlerts)
+		summary.PctMissingRouteID = (float64(summary.MissingRouteID) / total) * 100
+		summary.PctMissingStopID = (float64(summary.MissingStopID) / total) * 100
+		summary.PctTextOnly = (float64(summary.MissingBothRouteAndStop) / total) * 100
+	}
+
+	fixtures := combineFixtures(hebrewFixtures, otherFixtures, maxFixtures)
+	return summary, fixtures, nil
+}
+
+func extractEntitySelectors(selectors []*gtfs.EntitySelector) (routeIDs, stopIDs []string) {
+	seenRoutes := make(map[string]struct{})
+	seenStops := make(map[string]struct{})
+
+	for _, ie := range selectors {
+		if ie == nil {
+			continue
+		}
+		routeID := strings.TrimSpace(ie.GetRouteId())
+		if routeID == "" {
+			routeID = strings.TrimSpace(ie.GetTrip().GetRouteId())
+		}
+		if routeID != "" {
+			if _, ok := seenRoutes[routeID]; !ok {
+				seenRoutes[routeID] = struct{}{}
+				routeIDs = append(routeIDs, routeID)
+			}
+		}
+
+		stopID := strings.TrimSpace(ie.GetStopId())
+		if stopID != "" {
+			if _, ok := seenStops[stopID]; !ok {
+				seenStops[stopID] = struct{}{}
+				stopIDs = append(stopIDs, stopID)
+			}
+		}
+	}
+	return routeIDs, stopIDs
+}
+
+func extractActivePeriods(alert *gtfs.Alert) [][2]uint64 {
+	periods := alert.GetActivePeriod()
+	if len(periods) == 0 {
+		periods = alert.GetImpactPeriod()
+	}
+	if len(periods) == 0 {
+		return nil
+	}
+
+	out := make([][2]uint64, 0, len(periods))
+	for _, tr := range periods {
+		if tr == nil {
+			continue
+		}
+		out = append(out, [2]uint64{tr.GetStart(), tr.GetEnd()})
+	}
+	return out
+}
+
+func extractPreferredTranslation(ts *gtfs.TranslatedString) (text, declaredLang string) {
+	translations := ts.GetTranslation()
+	if len(translations) == 0 {
+		return "", ""
+	}
+
+	bestPriority := 99
+	for _, tr := range translations {
+		if tr == nil {
+			continue
+		}
+		candidate := strings.TrimSpace(tr.GetText())
+		if candidate == "" {
+			continue
+		}
+		langTag := normalizeLanguageTag(tr.GetLanguage())
+		priority := translationPriority(langTag, candidate)
+		if priority < bestPriority {
+			bestPriority = priority
+			text = candidate
+			declaredLang = langTag
+			if bestPriority == 0 {
+				break
+			}
+		}
+	}
+	return text, declaredLang
+}
+
+func translationPriority(langTag, text string) int {
+	if langTag == langHebrew || containsScript(text, unicode.Hebrew) {
+		return 0
+	}
+	if langTag == langArabic || containsScript(text, unicode.Arabic) {
+		return 1
+	}
+	if langTag == langEnglish || containsScript(text, unicode.Latin) {
+		return 2
+	}
+	return 3
+}
+
+func containsScript(s string, table *unicode.RangeTable) bool {
+	for _, r := range s {
+		if unicode.In(r, table) {
+			return true
+		}
+	}
+	return false
+}
+
+func normalizeLanguageTag(raw string) string {
+	lower := strings.ToLower(strings.TrimSpace(raw))
+	if lower == "" {
+		return ""
+	}
+	base, _, _ := strings.Cut(lower, "-")
+	base, _, _ = strings.Cut(base, "_")
+	switch base {
+	case "he", "iw":
+		return langHebrew
+	case "ar":
+		return langArabic
+	case "en":
+		return langEnglish
+	default:
+		return base
+	}
+}
+
+func classifyLanguage(headerScrubbed, descScrubbed, headerLang, descLang string) string {
+	combined := headerScrubbed + " " + descScrubbed
+	combined = strings.ReplaceAll(combined, redactedPhone, " ")
+	combined = strings.ReplaceAll(combined, redactedEmail, " ")
+
+	var hebrewCount, arabicCount, latinCount, otherLetterCount int
+	for _, r := range combined {
+		switch {
+		case unicode.In(r, unicode.Hebrew):
+			hebrewCount++
+		case unicode.In(r, unicode.Arabic):
+			arabicCount++
+		case unicode.In(r, unicode.Latin):
+			latinCount++
+		case unicode.IsLetter(r):
+			otherLetterCount++
+		}
+	}
+
+	switch {
+	case hebrewCount > 0 && hebrewCount >= arabicCount:
+		return langHebrew
+	case arabicCount > 0:
+		return langArabic
+	case latinCount > 0 && latinCount >= otherLetterCount:
+		return langEnglish
+	case otherLetterCount > 0:
+		return langOther
+	}
+
+	for _, tag := range []string{headerLang, descLang} {
+		switch tag {
+		case langHebrew, langArabic, langEnglish:
+			return tag
+		}
+	}
+	return langOther
+}
+
+func scrubPII(s string) string {
+	if s == "" {
+		return ""
+	}
+	cleaned := emailRegexp.ReplaceAllString(s, redactedEmail)
+	cleaned = phoneRegexp.ReplaceAllString(cleaned, redactedPhone)
+	return cleaned
+}
+
+func normalizeForHash(headerText, descText string) string {
+	h := strings.Join(strings.Fields(strings.ToLower(headerText)), " ")
+	d := strings.Join(strings.Fields(strings.ToLower(descText)), " ")
+	return h + "\n" + d
+}
+
+func combineFixtures(hebrewFixtures, otherFixtures []SanitizedAlert, maxFixtures int) []SanitizedAlert {
+	totalCap := min(len(hebrewFixtures)+len(otherFixtures), maxFixtures)
+	out := make([]SanitizedAlert, 0, totalCap)
+	for _, f := range hebrewFixtures {
+		if len(out) >= maxFixtures {
+			break
+		}
+		out = append(out, f)
+	}
+	for _, f := range otherFixtures {
+		if len(out) >= maxFixtures {
+			break
+		}
+		out = append(out, f)
+	}
+	return out
+}

@@ -1,0 +1,56 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<S:Envelope xmlns:S="http://schemas.xmlsoap.org/soap/envelope/">
+  <S:Body>
+    <ns2:GetStopMonitoringResponse xmlns:ns2="http://new.webservice.namespace" xmlns="http://www.siri.org.uk/siri">
+      <Answer>
+        <ResponseTimestamp>2026-12-28T20:10:00+02:00</ResponseTimestamp>
+        <StopMonitoringDelivery version="2.8">
+          <ResponseTimestamp>2026-12-28T20:10:00+02:00</ResponseTimestamp>
+          <Status>true</Status>
+          <MonitoredStopVisit>
+            <RecordedAtTime>2026-12-28T20:09:45+02:00</RecordedAtTime>
+            <MonitoredVehicleJourney>
+              <LineRef>240</LineRef>
+              <FramedVehicleJourneyRef>
+                <DataFrameRef>2026-12-28</DataFrameRef>
+                <DatedVehicleJourneyRef>12345678</DatedVehicleJourneyRef>
+              </FramedVehicleJourneyRef>
+              <OperatorRef>5</OperatorRef>
+              <OriginAimedDepartureTime>2026-12-28T19:30:00+02:00</OriginAimedDepartureTime>
+              <VehicleLocation>
+                <Longitude>34.7818</Longitude>
+                <Latitude>32.0853</Latitude>
+              </VehicleLocation>
+              <Bearing>182.5</Bearing>
+              <Velocity>42</Velocity>
+              <VehicleRef>9876543</VehicleRef>
+              <MonitoredCall>
+                <StopPointRef>37350</StopPointRef>
+                <AimedArrivalTime>2026-12-28T20:15:00+02:00</AimedArrivalTime>
+                <ExpectedArrivalTime>2026-12-28T20:16:30+02:00</ExpectedArrivalTime>
+              </MonitoredCall>
+            </MonitoredVehicleJourney>
+          </MonitoredStopVisit>
+          <MonitoredStopVisit>
+            <RecordedAtTime>2026-12-28T20:09:50+02:00</RecordedAtTime>
+            <MonitoredVehicleJourney>
+              <LineRef>9001</LineRef>
+              <FramedVehicleJourneyRef>
+                <DataFrameRef>2026-12-28</DataFrameRef>
+                <DatedVehicleJourneyRef>87654321</DatedVehicleJourneyRef>
+              </FramedVehicleJourneyRef>
+              <OperatorRef>2</OperatorRef>
+              <OriginAimedDepartureTime>2026-12-28T19:45:00+02:00</OriginAimedDepartureTime>
+              <VehicleRef>RAIL-104</VehicleRef>
+              <MonitoredCall>
+                <StopPointRef>37000</StopPointRef>
+                <AimedArrivalTime>2026-12-28T20:20:00+02:00</AimedArrivalTime>
+                <ExpectedArrivalTime>2026-12-28T20:21:15+02:00</ExpectedArrivalTime>
+              </MonitoredCall>
+            </MonitoredVehicleJourney>
+          </MonitoredStopVisit>
+        </StopMonitoringDelivery>
+      </Answer>
+    </ns2:GetStopMonitoringResponse>
+  </S:Body>
+</S:Envelope>

@@ -1,0 +1,23 @@
+header:
+  license:
+    spdx-id: MPL-2.0
+    content: |
+      Copyright Contributors to the Catcher project
+      SPDX-License-Identifier: MPL-2.0
+  paths:
+    - '**/*.go'
+    - '**/*.rs'
+    - '**/*.dart'
+    - '**/*.kt'
+    - '**/*.kts'
+    - '**/*.proto'
+    - '**/*.py'
+    - '**/*.sh'
+    - '**/*.sql'
+  paths-ignore:
+    - '**/*.pb.go'
+    - '**/*.g.dart'
+    - '**/*.freezed.dart'
+    - '**/testdata/**'
+    - '**/generated/**'
+  comment: never

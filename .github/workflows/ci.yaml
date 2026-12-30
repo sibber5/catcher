@@ -1,0 +1,119 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  license-headers:
+    name: MPL 2.0 License Headers
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Check MPL 2.0 Headers
+        uses: apache/skywalking-eyes/header@v0.9.0
+        with:
+          mode: check
+          config: .licenserc.yaml
+
+  workflow-lint:
+    name: Lint GitHub Workflows
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Lint Workflows (actionlint)
+        run: |
+          set -euo pipefail
+          curl -fsSL -o /tmp/actionlint.tar.gz \
+            https://github.com/rhysd/actionlint/releases/download/v1.7.12/actionlint_1.7.12_linux_amd64.tar.gz
+          echo "8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8  /tmp/actionlint.tar.gz" | sha256sum -c -
+          tar -xzf /tmp/actionlint.tar.gz -C /tmp actionlint
+          /tmp/actionlint .github/workflows/*.yaml
+
+  discover-go:
+    name: Discover Go Modules
+    runs-on: ubuntu-latest
+    outputs:
+      modules: ${{ steps.find.outputs.modules }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Find Go Modules
+        id: find
+        run: |
+          set -euo pipefail
+          entries=()
+          while IFS= read -r modfile; do
+            dir="$(dirname "${modfile#./}")"
+            modpath="$(awk '$1 == "module" { print $2; exit }' "${modfile}")"
+            entries+=("$(jq -cn --arg dir "${dir}" --arg module "${modpath}" '{dir: $dir, module: $module}')")
+          done < <(find . -name go.mod -not -path '*/vendor/*' -not -path '*/.git/*' | sort)
+          if [ "${#entries[@]}" -eq 0 ]; then
+            echo "modules=[]" >> "${GITHUB_OUTPUT}"
+            exit 0
+          fi
+          json="$(printf '%s\n' "${entries[@]}" | jq -cs '.')"
+          echo "modules=${json}" >> "${GITHUB_OUTPUT}"
+
+  go:
+    name: Go (${{ matrix.dir }})
+    needs: discover-go
+    if: needs.discover-go.outputs.modules != '[]'
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.discover-go.outputs.modules) }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Setup Go
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: ${{ matrix.dir }}/go.mod
+          cache-dependency-path: ${{ matrix.dir }}/go.sum
+
+      - name: Verify & Test
+        working-directory: ${{ matrix.dir }}
+        run: |
+          set -euo pipefail
+          go mod verify
+          go test -race -shuffle=on -count=1 -vet=all ./...
+
+      - name: Hardened Lint
+        uses: golangci/golangci-lint-action@v9
+        with:
+          version: v2.16.0
+          working-directory: ${{ matrix.dir }}
+          args: --config=${{ github.workspace }}/.golangci.yaml
+
+      - name: Static Nil-Safety (nilaway)
+        working-directory: ${{ matrix.dir }}
+        env:
+          GO_MODULE: ${{ matrix.module }}
+        run: |
+          set -euo pipefail
+          go install go.uber.org/nilaway/cmd/nilaway@f5f3f0eff7a5fe111ca043cd142b3aea4d326ef1
+          nilaway -include-pkgs="${GO_MODULE}" ./...
+
+      - name: Security & Dead-Code Analysis
+        working-directory: ${{ matrix.dir }}
+        run: |
+          set -euo pipefail
+          go install golang.org/x/vuln/cmd/govulncheck@v1.11.0
+          govulncheck ./...
+          go install golang.org/x/tools/cmd/deadcode@v0.54.0
+          out=$(deadcode -test ./... 2>&1) || { printf '%s\n' "$out"; exit 1; }
+          if [ -n "$out" ]; then
+            printf '%s\n' "$out"
+            exit 1
+          fi

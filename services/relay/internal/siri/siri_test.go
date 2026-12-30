@@ -1,0 +1,1048 @@
+// Copyright Contributors to the Catcher project
+// SPDX-License-Identifier: MPL-2.0
+
+package siri_test
+
+import (
+	"bytes"
+	"compress/gzip"
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/x509"
+	"encoding/hex"
+	"encoding/xml"
+	"errors"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"os"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/sibber5/catcher/services/relay/internal/netbind"
+	"github.com/sibber5/catcher/services/relay/internal/siri"
+)
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) {
+	return f(req)
+}
+
+func newTestUpstreamClient(t *testing.T, srv *httptest.Server) *http.Client {
+	t.Helper()
+	pool := x509.NewCertPool()
+	pool.AddCert(srv.Certificate())
+	client, err := netbind.NewUpstreamClient(netbind.UpstreamConfig{
+		RootCAs: pool,
+	})
+	if err != nil {
+		t.Fatalf("NewUpstreamClient() error = %v", err)
+	}
+	return client
+}
+
+func gzipBytes(t *testing.T, data []byte) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	gz := gzip.NewWriter(&buf)
+	if _, err := gz.Write(data); err != nil {
+		t.Fatalf("gz.Write() error = %v", err)
+	}
+	if closeErr := gz.Close(); closeErr != nil {
+		t.Fatalf("gz.Close() error = %v", closeErr)
+	}
+	return buf.Bytes()
+}
+
+func gunzipBytes(t *testing.T, data []byte) []byte {
+	t.Helper()
+	gz, err := gzip.NewReader(bytes.NewReader(data))
+	if err != nil {
+		t.Fatalf("gzip.NewReader() error = %v", err)
+	}
+	out, err := io.ReadAll(gz)
+	if err != nil {
+		if closeErr := gz.Close(); closeErr != nil {
+			t.Fatalf("io.ReadAll() error = %v (close error = %v)", err, closeErr)
+		}
+		t.Fatalf("io.ReadAll() error = %v", err)
+	}
+	if closeErr := gz.Close(); closeErr != nil {
+		t.Fatalf("gz.Close() error = %v", closeErr)
+	}
+	return out
+}
+
+func mustSHA256Hex(data []byte) string {
+	sum := sha256.Sum256(data)
+	return hex.EncodeToString(sum[:])
+}
+
+func closeBody(t *testing.T, body io.Closer) {
+	t.Helper()
+	if body == nil {
+		return
+	}
+	if err := body.Close(); err != nil {
+		t.Fatalf("body.Close() error = %v", err)
+	}
+}
+
+func TestJSONGetTransport_AllActiveTripsQueryCompliance(t *testing.T) {
+	t.Parallel()
+
+	forbiddenParams := []string{
+		"LineRef",
+		"PreviewInterval",
+		"StartTime",
+		"MaximumStopVisits",
+		"MaximumStopVisitsPerLine",
+	}
+
+	cases := []struct {
+		name   string
+		suffix string
+	}{
+		{name: "bare host", suffix: ""},
+		{name: "bare host trailing slash", suffix: "/"},
+		{name: "already includes versioned json path", suffix: "/2.8/json"},
+		{name: "versioned json path trailing slash", suffix: "/2.8/json/"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			const apiKey = "super-secret-mot-key-123"
+			gzEmpty := gzipBytes(t, []byte(`{}`))
+			var gotPath string
+			var gotAcceptEncoding string
+			var gotMethod string
+			var gotQueryKeys map[string]string
+
+			srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				gotMethod = r.Method
+				gotPath = r.URL.Path
+				gotAcceptEncoding = r.Header.Get("Accept-Encoding")
+				q := r.URL.Query()
+				gotQueryKeys = make(map[string]string, len(q))
+				for k := range q {
+					gotQueryKeys[k] = q.Get(k)
+				}
+				w.Header().Set("Content-Type", "application/json")
+				w.Header().Set("Content-Encoding", "gzip")
+				if _, err := w.Write(gzEmpty); err != nil {
+					t.Errorf("w.Write() error = %v", err)
+				}
+			}))
+			t.Cleanup(srv.Close)
+
+			client := newTestUpstreamClient(t, srv)
+			tr, err := siri.NewJSONGetTransport(client, srv.URL+tc.suffix, apiKey)
+			if err != nil {
+				t.Fatalf("NewJSONGetTransport() error = %v", err)
+			}
+
+			resp, err := tr.FetchAllActiveTrips(t.Context())
+			if err != nil {
+				t.Fatalf("FetchAllActiveTrips() error = %v", err)
+			}
+			t.Cleanup(func() { closeBody(t, resp.Body) })
+
+			if tr.Name() == "" {
+				t.Fatalf("Name() returned empty string")
+			}
+			if gotMethod != http.MethodGet {
+				t.Fatalf("method = %q, want %q", gotMethod, http.MethodGet)
+			}
+			if gotPath != "/2.8/json" {
+				t.Fatalf("path = %q, want %q", gotPath, "/2.8/json")
+			}
+			if gotAcceptEncoding != "gzip" {
+				t.Fatalf("Accept-Encoding = %q, want %q", gotAcceptEncoding, "gzip")
+			}
+			if gotQueryKeys["Key"] != apiKey {
+				t.Fatalf("Key = %q, want %q", gotQueryKeys["Key"], apiKey)
+			}
+			if gotQueryKeys["MonitoringRef"] != "AllActiveTripsFilter" {
+				t.Fatalf("MonitoringRef = %q, want %q", gotQueryKeys["MonitoringRef"], "AllActiveTripsFilter")
+			}
+			if gotQueryKeys["StopVisitDetailLevel"] != "normal" {
+				t.Fatalf("StopVisitDetailLevel = %q, want %q", gotQueryKeys["StopVisitDetailLevel"], "normal")
+			}
+			for _, forbidden := range forbiddenParams {
+				if _, ok := gotQueryKeys[forbidden]; ok {
+					t.Fatalf("forbidden query param %q was sent", forbidden)
+				}
+			}
+			if len(gotQueryKeys) != 3 {
+				t.Fatalf("query param count = %d (%v), want exactly 3", len(gotQueryKeys), gotQueryKeys)
+			}
+			if resp.StatusCode != http.StatusOK {
+				t.Fatalf("StatusCode = %d, want 200", resp.StatusCode)
+			}
+			if resp.ContentEncoding != "gzip" {
+				t.Fatalf("ContentEncoding = %q, want %q", resp.ContentEncoding, "gzip")
+			}
+			if resp.ContentType != "application/json" {
+				t.Fatalf("ContentType = %q, want %q", resp.ContentType, "application/json")
+			}
+			if resp.FetchedAt.IsZero() {
+				t.Fatalf("FetchedAt is zero")
+			}
+		})
+	}
+}
+
+func TestJSONGetTransport_StopMonitoringSingleStop(t *testing.T) {
+	t.Parallel()
+
+	const apiKey = "secret-stop-key-456"
+	var gotMonitoringRef string
+	var gotPath string
+
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotPath = r.URL.Path
+		gotMonitoringRef = r.URL.Query().Get("MonitoringRef")
+		w.Header().Set("Content-Type", "application/json")
+		if _, err := w.Write([]byte(`{}`)); err != nil {
+			t.Errorf("w.Write() error = %v", err)
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	client := newTestUpstreamClient(t, srv)
+	tr, err := siri.NewJSONGetTransport(client, srv.URL, apiKey)
+	if err != nil {
+		t.Fatalf("NewJSONGetTransport() error = %v", err)
+	}
+
+	resp, err := tr.FetchStopMonitoring(t.Context(), "37350")
+	if err != nil {
+		t.Fatalf("FetchStopMonitoring() error = %v", err)
+	}
+	closeBody(t, resp.Body)
+
+	if gotPath != "/2.8/json" {
+		t.Fatalf("path = %q, want /2.8/json", gotPath)
+	}
+	if gotMonitoringRef != "37350" {
+		t.Fatalf("MonitoringRef = %q, want 37350", gotMonitoringRef)
+	}
+
+	for _, bad := range []string{"", "   "} {
+		emptyResp, emptyErr := tr.FetchStopMonitoring(t.Context(), bad)
+		closeBody(t, emptyResp.Body)
+		if emptyErr == nil {
+			t.Fatalf("FetchStopMonitoring(%q) succeeded, want error", bad)
+		}
+	}
+}
+
+func TestJSONGetTransport_RedactsAPIKeyOnErrors(t *testing.T) {
+	t.Parallel()
+
+	const apiKey = "json-api-secret-xyz-999"
+
+	t.Run("non-200 status", func(t *testing.T) {
+		t.Parallel()
+		srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusInternalServerError)
+			if _, err := w.Write([]byte("upstream error echoing " + apiKey)); err != nil {
+				t.Errorf("w.Write() error = %v", err)
+			}
+		}))
+		t.Cleanup(srv.Close)
+
+		tr, err := siri.NewJSONGetTransport(newTestUpstreamClient(t, srv), srv.URL, apiKey)
+		if err != nil {
+			t.Fatalf("NewJSONGetTransport() error = %v", err)
+		}
+
+		resp, err := tr.FetchAllActiveTrips(t.Context())
+		closeBody(t, resp.Body)
+		if err == nil {
+			t.Fatalf("expected error on HTTP 500")
+		}
+		if strings.Contains(err.Error(), apiKey) {
+			t.Fatalf("error leaked apiKey: %q", err.Error())
+		}
+	})
+
+	t.Run("transport failure", func(t *testing.T) {
+		t.Parallel()
+		client := &http.Client{
+			Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				return nil, errors.New("dial failed for " + req.URL.String())
+			}),
+		}
+		tr, err := siri.NewJSONGetTransport(client, "https://mot.example", apiKey)
+		if err != nil {
+			t.Fatalf("NewJSONGetTransport() error = %v", err)
+		}
+
+		resp, err := tr.FetchAllActiveTrips(t.Context())
+		closeBody(t, resp.Body)
+		if err == nil {
+			t.Fatalf("expected transport error")
+		}
+		if strings.Contains(err.Error(), apiKey) {
+			t.Fatalf("error leaked apiKey: %q", err.Error())
+		}
+	})
+
+	t.Run("context sentinels preserved and apiKey redacted", func(t *testing.T) {
+		t.Parallel()
+		for _, sentinel := range []error{context.Canceled, context.DeadlineExceeded} {
+			client := &http.Client{
+				Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+					return nil, &url.Error{Op: "Get", URL: req.URL.String(), Err: sentinel}
+				}),
+			}
+			tr, err := siri.NewJSONGetTransport(client, "https://mot.example", apiKey)
+			if err != nil {
+				t.Fatalf("NewJSONGetTransport() error = %v", err)
+			}
+
+			resp, err := tr.FetchAllActiveTrips(t.Context())
+			closeBody(t, resp.Body)
+			if !errors.Is(err, sentinel) {
+				t.Fatalf("errors.Is(%v, %v) = false, want true", err, sentinel)
+			}
+			if strings.Contains(err.Error(), apiKey) {
+				t.Fatalf("error leaked apiKey: %q", err.Error())
+			}
+		}
+	})
+}
+
+func TestSOAPTransport_AllActiveTripsAndStopMonitoring(t *testing.T) {
+	t.Parallel()
+
+	const requestorRef = "mot-soap-secret-req-ref-789"
+	const soapAction = "GetStopMonitoring"
+	forbiddenElements := []string{
+		"LineRef",
+		"PreviewInterval",
+		"StartTime",
+		"MaximumStopVisits",
+		"MaximumStopVisitsPerLine",
+	}
+
+	type parsedSOAPRequest struct {
+		RequestTimestamp          string
+		RequestorRef              string
+		MonitoringRef             string
+		StopMonitoringDetailLevel string
+		ElementNames              map[string]bool
+	}
+
+	parseRequestXML := func(t *testing.T, body []byte) parsedSOAPRequest {
+		t.Helper()
+		dec := xml.NewDecoder(bytes.NewReader(body))
+		parsed := parsedSOAPRequest{ElementNames: make(map[string]bool)}
+		var current string
+		for {
+			tok, err := dec.Token()
+			if errors.Is(err, io.EOF) {
+				break
+			}
+			if err != nil {
+				t.Fatalf("invalid SOAP request XML: %v\nbody:\n%s", err, string(body))
+			}
+			switch elem := tok.(type) {
+			case xml.StartElement:
+				current = elem.Name.Local
+				parsed.ElementNames[current] = true
+			case xml.CharData:
+				text := strings.TrimSpace(string(elem))
+				if text == "" {
+					continue
+				}
+				switch current {
+				case "RequestTimestamp":
+					parsed.RequestTimestamp = text
+				case "RequestorRef":
+					parsed.RequestorRef = text
+				case "MonitoringRef":
+					parsed.MonitoringRef = text
+				case "StopMonitoringDetailLevel":
+					parsed.StopMonitoringDetailLevel = text
+				}
+			case xml.EndElement:
+				current = ""
+			}
+		}
+		return parsed
+	}
+
+	t.Run("all active trips with SOAPAction", func(t *testing.T) {
+		t.Parallel()
+
+		var gotMethod, gotContentType, gotSOAPAction, gotAcceptEncoding string
+		var gotBody []byte
+
+		srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			gotMethod = r.Method
+			gotContentType = r.Header.Get("Content-Type")
+			gotSOAPAction = r.Header.Get("Soapaction")
+			gotAcceptEncoding = r.Header.Get("Accept-Encoding")
+			var err error
+			gotBody, err = io.ReadAll(r.Body)
+			if err != nil {
+				t.Errorf("io.ReadAll(r.Body) error = %v", err)
+			}
+			w.Header().Set("Content-Type", "text/xml; charset=utf-8")
+			if _, writeErr := w.Write([]byte(`<ok/>`)); writeErr != nil {
+				t.Errorf("w.Write() error = %v", writeErr)
+			}
+		}))
+		t.Cleanup(srv.Close)
+
+		tr, err := siri.NewSOAPTransport(newTestUpstreamClient(t, srv), srv.URL+"/soap", requestorRef, soapAction)
+		if err != nil {
+			t.Fatalf("NewSOAPTransport() error = %v", err)
+		}
+
+		resp, err := tr.FetchAllActiveTrips(t.Context())
+		if err != nil {
+			t.Fatalf("FetchAllActiveTrips() error = %v", err)
+		}
+		t.Cleanup(func() { closeBody(t, resp.Body) })
+
+		if tr.Name() == "" {
+			t.Fatalf("Name() returned empty string")
+		}
+		if gotMethod != http.MethodPost {
+			t.Fatalf("method = %q, want POST", gotMethod)
+		}
+		if gotContentType != "text/xml; charset=utf-8" {
+			t.Fatalf("Content-Type = %q, want %q", gotContentType, "text/xml; charset=utf-8")
+		}
+		if gotSOAPAction != soapAction {
+			t.Fatalf("SOAPAction = %q, want %q", gotSOAPAction, soapAction)
+		}
+		if gotAcceptEncoding != "gzip" {
+			t.Fatalf("Accept-Encoding = %q, want gzip", gotAcceptEncoding)
+		}
+
+		bodyStr := string(gotBody)
+		for _, tag := range []string{"<RequestTimestamp>", "<RequestorRef>", "<MonitoringRef>", "<StopMonitoringDetailLevel>normal</StopMonitoringDetailLevel>"} {
+			if !strings.Contains(bodyStr, tag) {
+				t.Fatalf("SOAP body missing %q:\n%s", tag, bodyStr)
+			}
+		}
+
+		parsed := parseRequestXML(t, gotBody)
+		if _, parseErr := time.Parse(time.RFC3339, parsed.RequestTimestamp); parseErr != nil {
+			t.Fatalf("RequestTimestamp %q is not valid RFC3339: %v", parsed.RequestTimestamp, parseErr)
+		}
+		if parsed.RequestorRef != requestorRef {
+			t.Fatalf("RequestorRef = %q, want %q", parsed.RequestorRef, requestorRef)
+		}
+		if parsed.MonitoringRef != "AllActiveTripsFilter" {
+			t.Fatalf("MonitoringRef = %q, want AllActiveTripsFilter", parsed.MonitoringRef)
+		}
+		if parsed.StopMonitoringDetailLevel != "normal" {
+			t.Fatalf("StopMonitoringDetailLevel = %q, want normal", parsed.StopMonitoringDetailLevel)
+		}
+		for _, forbidden := range forbiddenElements {
+			if parsed.ElementNames[forbidden] {
+				t.Fatalf("forbidden element %q present in AllActiveTripsFilter SOAP request", forbidden)
+			}
+		}
+	})
+
+	t.Run("stop monitoring without SOAPAction escapes xml", func(t *testing.T) {
+		t.Parallel()
+
+		var gotSOAPActionPresent bool
+		var gotBody []byte
+
+		srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, gotSOAPActionPresent = r.Header["Soapaction"]
+			var err error
+			gotBody, err = io.ReadAll(r.Body)
+			if err != nil {
+				t.Errorf("io.ReadAll(r.Body) error = %v", err)
+			}
+			w.Header().Set("Content-Type", "text/xml; charset=utf-8")
+			if _, writeErr := w.Write([]byte(`<ok/>`)); writeErr != nil {
+				t.Errorf("w.Write() error = %v", writeErr)
+			}
+		}))
+		t.Cleanup(srv.Close)
+
+		tr, err := siri.NewSOAPTransport(newTestUpstreamClient(t, srv), srv.URL, requestorRef, "")
+		if err != nil {
+			t.Fatalf("NewSOAPTransport() error = %v", err)
+		}
+
+		resp, err := tr.FetchStopMonitoring(t.Context(), "37350")
+		if err != nil {
+			t.Fatalf("FetchStopMonitoring() error = %v", err)
+		}
+		closeBody(t, resp.Body)
+
+		if gotSOAPActionPresent {
+			t.Fatalf("SOAPAction header should be omitted when soapAction is empty")
+		}
+		parsed := parseRequestXML(t, gotBody)
+		if parsed.MonitoringRef != "37350" {
+			t.Fatalf("MonitoringRef = %q, want 37350", parsed.MonitoringRef)
+		}
+
+		specialStop := `37350<Injected/>&"`
+		resp2, err := tr.FetchStopMonitoring(t.Context(), specialStop)
+		if err != nil {
+			t.Fatalf("FetchStopMonitoring(special) error = %v", err)
+		}
+		closeBody(t, resp2.Body)
+		parsed2 := parseRequestXML(t, gotBody)
+		if parsed2.MonitoringRef != specialStop {
+			t.Fatalf("MonitoringRef = %q, want %q", parsed2.MonitoringRef, specialStop)
+		}
+		if parsed2.ElementNames["Injected"] {
+			t.Fatalf("XML injection occurred in stopCode")
+		}
+
+		emptyResp, emptyErr := tr.FetchStopMonitoring(t.Context(), "  ")
+		closeBody(t, emptyResp.Body)
+		if emptyErr == nil {
+			t.Fatalf("FetchStopMonitoring(whitespace) succeeded, want error")
+		}
+	})
+
+	t.Run("http 500 and transport failure redact requestorRef", func(t *testing.T) {
+		t.Parallel()
+
+		srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusInternalServerError)
+			if _, err := w.Write([]byte("SOAP fault echoing " + requestorRef)); err != nil {
+				t.Errorf("w.Write() error = %v", err)
+			}
+		}))
+		t.Cleanup(srv.Close)
+
+		tr, err := siri.NewSOAPTransport(newTestUpstreamClient(t, srv), srv.URL, requestorRef, "")
+		if err != nil {
+			t.Fatalf("NewSOAPTransport() error = %v", err)
+		}
+
+		resp, err := tr.FetchAllActiveTrips(t.Context())
+		closeBody(t, resp.Body)
+		if err == nil {
+			t.Fatalf("expected error on HTTP 500")
+		}
+		if strings.Contains(err.Error(), requestorRef) {
+			t.Fatalf("HTTP 500 error leaked requestorRef: %q", err.Error())
+		}
+
+		failClient := &http.Client{
+			Transport: roundTripFunc(func(_ *http.Request) (*http.Response, error) {
+				return nil, errors.New("connection reset for requestor " + requestorRef)
+			}),
+		}
+		trFail, err := siri.NewSOAPTransport(failClient, "https://mot.example:8081/siri", requestorRef, "")
+		if err != nil {
+			t.Fatalf("NewSOAPTransport() error = %v", err)
+		}
+
+		resp2, err := trFail.FetchAllActiveTrips(t.Context())
+		closeBody(t, resp2.Body)
+		if err == nil {
+			t.Fatalf("expected transport error")
+		}
+		if strings.Contains(err.Error(), requestorRef) {
+			t.Fatalf("transport error leaked requestorRef: %q", err.Error())
+		}
+	})
+
+	t.Run("context sentinels preserved and requestorRef redacted", func(t *testing.T) {
+		t.Parallel()
+		for _, sentinel := range []error{context.Canceled, context.DeadlineExceeded} {
+			client := &http.Client{
+				Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+					return nil, &url.Error{
+						Op:  "Post",
+						URL: req.URL.String(),
+						Err: errors.Join(errors.New("requestor "+requestorRef), sentinel),
+					}
+				}),
+			}
+			tr, err := siri.NewSOAPTransport(client, "https://mot.example:8081/siri", requestorRef, "")
+			if err != nil {
+				t.Fatalf("NewSOAPTransport() error = %v", err)
+			}
+
+			resp, err := tr.FetchAllActiveTrips(t.Context())
+			closeBody(t, resp.Body)
+			if !errors.Is(err, sentinel) {
+				t.Fatalf("errors.Is(%v, %v) = false, want true", err, sentinel)
+			}
+			if strings.Contains(err.Error(), requestorRef) {
+				t.Fatalf("error leaked requestorRef: %q", err.Error())
+			}
+		}
+	})
+}
+
+func TestStreamPassThroughOrGzip_ZeroCopyGzipAndCompressPlain(t *testing.T) {
+	t.Parallel()
+
+	plain := bytes.Repeat([]byte(`{"LineRef":"240","StopPointRef":"37350"}`), 512)
+	preGzipped := gzipBytes(t, plain)
+
+	for _, enc := range []string{"gzip", " GZIP ", "x-gzip"} {
+		t.Run("passthrough_"+strings.TrimSpace(enc), func(t *testing.T) {
+			t.Parallel()
+			var dst bytes.Buffer
+			stats, err := siri.StreamPassThroughOrGzip(
+				t.Context(),
+				bytes.NewReader(preGzipped),
+				enc,
+				&dst,
+				1<<20,
+				1<<20,
+			)
+			if err != nil {
+				t.Fatalf("StreamPassThroughOrGzip() error = %v", err)
+			}
+			if !stats.PassedThrough {
+				t.Fatalf("PassedThrough = false, want true")
+			}
+			if stats.ContentEncoding != "gzip" {
+				t.Fatalf("ContentEncoding = %q, want gzip", stats.ContentEncoding)
+			}
+			if !bytes.Equal(dst.Bytes(), preGzipped) {
+				t.Fatalf("dst bytes differ from pre-gzipped input")
+			}
+			if stats.BytesIn != int64(len(preGzipped)) {
+				t.Fatalf("BytesIn = %d, want %d", stats.BytesIn, len(preGzipped))
+			}
+			if stats.BytesOut != int64(len(preGzipped)) {
+				t.Fatalf("BytesOut = %d, want %d", stats.BytesOut, len(preGzipped))
+			}
+			if want := mustSHA256Hex(preGzipped); stats.SHA256 != want {
+				t.Fatalf("SHA256 = %q, want %q", stats.SHA256, want)
+			}
+		})
+	}
+
+	for _, enc := range []string{"", "identity", " IDENTITY "} {
+		t.Run("compress_"+strings.TrimSpace(enc), func(t *testing.T) {
+			t.Parallel()
+			var dst bytes.Buffer
+			stats, err := siri.StreamPassThroughOrGzip(
+				t.Context(),
+				bytes.NewReader(plain),
+				enc,
+				&dst,
+				1<<20,
+				1<<20,
+			)
+			if err != nil {
+				t.Fatalf("StreamPassThroughOrGzip() error = %v", err)
+			}
+			if stats.PassedThrough {
+				t.Fatalf("PassedThrough = true, want false")
+			}
+			if stats.ContentEncoding != "gzip" {
+				t.Fatalf("ContentEncoding = %q, want gzip", stats.ContentEncoding)
+			}
+			if stats.BytesIn != int64(len(plain)) {
+				t.Fatalf("BytesIn = %d, want %d", stats.BytesIn, len(plain))
+			}
+			if stats.BytesOut != int64(dst.Len()) {
+				t.Fatalf("BytesOut = %d, want %d", stats.BytesOut, dst.Len())
+			}
+			if want := mustSHA256Hex(dst.Bytes()); stats.SHA256 != want {
+				t.Fatalf("SHA256 = %q, want %q (gz.Close must complete before hashing)", stats.SHA256, want)
+			}
+			if got := gunzipBytes(t, dst.Bytes()); !bytes.Equal(got, plain) {
+				t.Fatalf("gunzipped output mismatch: got %d bytes, want %d bytes", len(got), len(plain))
+			}
+		})
+	}
+
+	t.Run("unsupported encoding br", func(t *testing.T) {
+		t.Parallel()
+		var dst bytes.Buffer
+		_, err := siri.StreamPassThroughOrGzip(t.Context(), bytes.NewReader(plain), "br", &dst, 1<<20, 1<<20)
+		if !errors.Is(err, siri.ErrUnsupportedEncoding) {
+			t.Fatalf("err = %v, want ErrUnsupportedEncoding", err)
+		}
+	})
+
+	t.Run("canceled context", func(t *testing.T) {
+		t.Parallel()
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		var dst bytes.Buffer
+		_, err := siri.StreamPassThroughOrGzip(ctx, bytes.NewReader(plain), "", &dst, 1<<20, 1<<20)
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("err = %v, want context.Canceled", err)
+		}
+	})
+}
+
+func TestStreamPassThroughOrGzip_EnforcesMaxPayloadBytes(t *testing.T) {
+	t.Parallel()
+
+	t.Run("uncompressed exceeds maxInputBytes", func(t *testing.T) {
+		t.Parallel()
+		const maxInput = int64(4096)
+		input := bytes.Repeat([]byte("A"), int(maxInput)+1024)
+		var dst bytes.Buffer
+
+		stats, err := siri.StreamPassThroughOrGzip(
+			t.Context(),
+			bytes.NewReader(input),
+			"",
+			&dst,
+			maxInput,
+			1<<20,
+		)
+		if !errors.Is(err, siri.ErrPayloadTooLarge) {
+			t.Fatalf("err = %v, want ErrPayloadTooLarge", err)
+		}
+		if stats.BytesIn > maxInput+1 {
+			t.Fatalf("BytesIn = %d, want <= %d", stats.BytesIn, maxInput+1)
+		}
+	})
+
+	t.Run("incompressible random exceeds maxCompressedBytes", func(t *testing.T) {
+		t.Parallel()
+		const maxCompressed = int64(8192)
+		randomData := make([]byte, 128<<10)
+		if _, err := rand.Read(randomData); err != nil {
+			t.Fatalf("rand.Read() error = %v", err)
+		}
+		var dst bytes.Buffer
+
+		stats, err := siri.StreamPassThroughOrGzip(
+			t.Context(),
+			bytes.NewReader(randomData),
+			"identity",
+			&dst,
+			1<<20,
+			maxCompressed,
+		)
+		if !errors.Is(err, siri.ErrPayloadTooLarge) {
+			t.Fatalf("err = %v, want ErrPayloadTooLarge", err)
+		}
+		if stats.BytesOut > maxCompressed+1 {
+			t.Fatalf("BytesOut = %d, want <= %d", stats.BytesOut, maxCompressed+1)
+		}
+	})
+
+	t.Run("pre-gzipped exceeds maxCompressedBytes", func(t *testing.T) {
+		t.Parallel()
+		const maxCompressed = int64(4096)
+		randomData := make([]byte, 64<<10)
+		if _, err := rand.Read(randomData); err != nil {
+			t.Fatalf("rand.Read() error = %v", err)
+		}
+		preGzipped := gzipBytes(t, randomData)
+		var dst bytes.Buffer
+
+		stats, err := siri.StreamPassThroughOrGzip(
+			t.Context(),
+			bytes.NewReader(preGzipped),
+			"gzip",
+			&dst,
+			1<<20,
+			maxCompressed,
+		)
+		if !errors.Is(err, siri.ErrPayloadTooLarge) {
+			t.Fatalf("err = %v, want ErrPayloadTooLarge", err)
+		}
+		if stats.BytesOut > maxCompressed+1 {
+			t.Fatalf("BytesOut = %d, want <= %d", stats.BytesOut, maxCompressed+1)
+		}
+	})
+
+	t.Run("exact maxInputBytes succeeds", func(t *testing.T) {
+		t.Parallel()
+		const maxInput = int64(4096)
+		input := bytes.Repeat([]byte("B"), int(maxInput))
+		var dst bytes.Buffer
+
+		stats, err := siri.StreamPassThroughOrGzip(
+			t.Context(),
+			bytes.NewReader(input),
+			"",
+			&dst,
+			maxInput,
+			1<<20,
+		)
+		if err != nil {
+			t.Fatalf("StreamPassThroughOrGzip() unexpected error = %v", err)
+		}
+		if stats.BytesIn != maxInput {
+			t.Fatalf("BytesIn = %d, want %d", stats.BytesIn, maxInput)
+		}
+	})
+}
+
+func assertSampleVisits(t *testing.T, visits []siri.Visit) {
+	t.Helper()
+	if len(visits) != 2 {
+		t.Fatalf("len(visits) = %d, want 2", len(visits))
+	}
+
+	bus := visits[0]
+	if bus.LineRef != "240" ||
+		bus.OperatorRef != "5" ||
+		bus.VehicleRef != "9876543" ||
+		bus.DataFrameRef != "2026-12-28" ||
+		bus.DatedVehicleJourneyRef != "12345678" ||
+		bus.OriginAimedDepartureTime != "2026-12-28T19:30:00+02:00" ||
+		bus.StopPointRef != "37350" ||
+		bus.AimedArrivalTime != "2026-12-28T20:15:00+02:00" ||
+		bus.ExpectedArrivalTime != "2026-12-28T20:16:30+02:00" ||
+		!bus.HasLocation ||
+		bus.Lat != 32.0853 ||
+		bus.Lon != 34.7818 ||
+		bus.Bearing != 182.5 ||
+		bus.Velocity != 42 {
+		t.Fatalf("unexpected bus visit: %+v", bus)
+	}
+
+	rail := visits[1]
+	if rail.LineRef != "9001" ||
+		rail.OperatorRef != "2" ||
+		rail.VehicleRef != "RAIL-104" ||
+		rail.DataFrameRef != "2026-12-28" ||
+		rail.DatedVehicleJourneyRef != "87654321" ||
+		rail.OriginAimedDepartureTime != "2026-12-28T19:45:00+02:00" ||
+		rail.StopPointRef != "37000" ||
+		rail.AimedArrivalTime != "2026-12-28T20:20:00+02:00" ||
+		rail.ExpectedArrivalTime != "2026-12-28T20:21:15+02:00" ||
+		rail.HasLocation {
+		t.Fatalf("unexpected rail visit: %+v", rail)
+	}
+}
+
+func readTestFixture(t *testing.T, path string) []byte {
+	t.Helper()
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("ReadFile(%s) error = %v", path, err)
+	}
+	return data
+}
+
+func TestOpenDecodedBody_GzipAndLimits(t *testing.T) {
+	t.Parallel()
+
+	jsonRaw := readTestFixture(t, "testdata/siri_sample.json")
+	soapRaw := readTestFixture(t, "testdata/siri_soap_sample.xml")
+
+	t.Run("gzipped json sample", func(t *testing.T) {
+		t.Parallel()
+		rc, err := siri.OpenDecodedBody(bytes.NewReader(gzipBytes(t, jsonRaw)), " GZIP ", 1<<20)
+		if err != nil {
+			t.Fatalf("OpenDecodedBody() error = %v", err)
+		}
+		t.Cleanup(func() { closeBody(t, rc) })
+		visits, err := siri.ParseJSONVisits(rc)
+		if err != nil {
+			t.Fatalf("ParseJSONVisits() error = %v", err)
+		}
+		assertSampleVisits(t, visits)
+	})
+
+	t.Run("x-gzip soap sample", func(t *testing.T) {
+		t.Parallel()
+		rc, err := siri.OpenDecodedBody(bytes.NewReader(gzipBytes(t, soapRaw)), "x-gzip", 1<<20)
+		if err != nil {
+			t.Fatalf("OpenDecodedBody() error = %v", err)
+		}
+		t.Cleanup(func() { closeBody(t, rc) })
+		visits, err := siri.ParseSOAPVisits(rc)
+		if err != nil {
+			t.Fatalf("ParseSOAPVisits() error = %v", err)
+		}
+		assertSampleVisits(t, visits)
+	})
+
+	t.Run("unsupported encoding br", func(t *testing.T) {
+		t.Parallel()
+		_, err := siri.OpenDecodedBody(bytes.NewReader(jsonRaw), "br", 1<<20)
+		if !errors.Is(err, siri.ErrUnsupportedEncoding) {
+			t.Fatalf("err = %v, want ErrUnsupportedEncoding", err)
+		}
+	})
+
+	t.Run("gzip bomb rejected", func(t *testing.T) {
+		t.Parallel()
+		bomb := gzipBytes(t, bytes.Repeat([]byte("0"), 256<<10))
+		rc, err := siri.OpenDecodedBody(bytes.NewReader(bomb), "gzip", 4096)
+		if err != nil {
+			t.Fatalf("OpenDecodedBody() error = %v", err)
+		}
+		t.Cleanup(func() { closeBody(t, rc) })
+		_, err = io.ReadAll(rc)
+		if !errors.Is(err, siri.ErrPayloadTooLarge) {
+			t.Fatalf("err = %v, want ErrPayloadTooLarge", err)
+		}
+	})
+
+	t.Run("exact decompressed limit succeeds", func(t *testing.T) {
+		t.Parallel()
+		payload := gzipBytes(t, jsonRaw)
+		rc, err := siri.OpenDecodedBody(bytes.NewReader(payload), "gzip", int64(len(jsonRaw)))
+		if err != nil {
+			t.Fatalf("OpenDecodedBody() error = %v", err)
+		}
+		t.Cleanup(func() { closeBody(t, rc) })
+		got, err := io.ReadAll(rc)
+		if err != nil {
+			t.Fatalf("io.ReadAll() error = %v", err)
+		}
+		if !bytes.Equal(got, jsonRaw) {
+			t.Fatalf("decoded bytes mismatch")
+		}
+	})
+}
+
+func TestParseJSONVisits_AndParseSOAPVisits(t *testing.T) {
+	t.Parallel()
+
+	t.Run("json", func(t *testing.T) {
+		t.Parallel()
+		f, err := os.Open("testdata/siri_sample.json")
+		if err != nil {
+			t.Fatalf("os.Open() error = %v", err)
+		}
+		t.Cleanup(func() { closeBody(t, f) })
+
+		visits, err := siri.ParseJSONVisits(f)
+		if err != nil {
+			t.Fatalf("ParseJSONVisits() error = %v", err)
+		}
+		assertSampleVisits(t, visits)
+	})
+
+	t.Run("soap", func(t *testing.T) {
+		t.Parallel()
+		f, err := os.Open("testdata/siri_soap_sample.xml")
+		if err != nil {
+			t.Fatalf("os.Open() error = %v", err)
+		}
+		t.Cleanup(func() { closeBody(t, f) })
+
+		visits, err := siri.ParseSOAPVisits(f)
+		if err != nil {
+			t.Fatalf("ParseSOAPVisits() error = %v", err)
+		}
+		assertSampleVisits(t, visits)
+	})
+}
+
+func TestParseSOAPVisits_RejectsFaultsAndErrorConditions(t *testing.T) {
+	t.Parallel()
+
+	const secretURL = "https://mot.example.test/siri?Key=super-secret-soap-key"
+	cases := []struct {
+		name    string
+		xmlBody string
+		wantSub string
+	}{
+		{
+			name: "soap 1.1 fault with url secret",
+			xmlBody: `<?xml version="1.0" encoding="UTF-8"?>
+<soap:Envelope xmlns:soap="http://schemas.xmlsoap.org/soap/envelope/">
+  <soap:Body>
+    <soap:Fault>
+      <faultcode>soap:Client</faultcode>
+      <faultstring>AllActiveTripsFilter failed for ` + secretURL + `</faultstring>
+    </soap:Fault>
+  </soap:Body>
+</soap:Envelope>`,
+			wantSub: "",
+		},
+		{
+			name: "soap 1.2 fault",
+			xmlBody: `<?xml version="1.0" encoding="UTF-8"?>
+<S:Envelope xmlns:S="http://www.w3.org/2003/05/soap-envelope">
+  <S:Body>
+    <S:Fault>
+      <S:Reason><S:Text xml:lang="en">Service temporarily unavailable</S:Text></S:Reason>
+    </S:Fault>
+  </S:Body>
+</S:Envelope>`,
+			wantSub: "Service temporarily unavailable",
+		},
+		{
+			name: "delivery error condition",
+			xmlBody: `<?xml version="1.0" encoding="UTF-8"?>
+<S:Envelope xmlns:S="http://schemas.xmlsoap.org/soap/envelope/">
+  <S:Body>
+    <ns2:GetStopMonitoringResponse xmlns:ns2="http://new.webservice.namespace" xmlns="http://www.siri.org.uk/siri">
+      <Answer>
+        <StopMonitoringDelivery version="2.8">
+          <Status>false</Status>
+          <ErrorCondition>
+            <Description>Invalid stop code for ` + secretURL + `</Description>
+          </ErrorCondition>
+        </StopMonitoringDelivery>
+      </Answer>
+    </ns2:GetStopMonitoringResponse>
+  </S:Body>
+</S:Envelope>`,
+			wantSub: "Invalid stop code",
+		},
+		{
+			name: "delivery status false without error condition",
+			xmlBody: `<?xml version="1.0" encoding="UTF-8"?>
+<S:Envelope xmlns:S="http://schemas.xmlsoap.org/soap/envelope/">
+  <S:Body>
+    <ns2:GetStopMonitoringResponse xmlns:ns2="http://new.webservice.namespace" xmlns="http://www.siri.org.uk/siri">
+      <Answer>
+        <StopMonitoringDelivery version="2.8">
+          <Status>false</Status>
+        </StopMonitoringDelivery>
+      </Answer>
+    </ns2:GetStopMonitoringResponse>
+  </S:Body>
+</S:Envelope>`,
+			wantSub: "",
+		},
+		{
+			name: "answer status false",
+			xmlBody: `<?xml version="1.0" encoding="UTF-8"?>
+<S:Envelope xmlns:S="http://schemas.xmlsoap.org/soap/envelope/">
+  <S:Body>
+    <ns2:GetStopMonitoringResponse xmlns:ns2="http://new.webservice.namespace" xmlns="http://www.siri.org.uk/siri">
+      <Answer>
+        <Status>false</Status>
+      </Answer>
+    </ns2:GetStopMonitoringResponse>
+  </S:Body>
+</S:Envelope>`,
+			wantSub: "",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			visits, err := siri.ParseSOAPVisits(strings.NewReader(tc.xmlBody))
+			if err == nil {
+				t.Fatalf("ParseSOAPVisits(%s) succeeded with %+v, want error", tc.name, visits)
+			}
+			if tc.wantSub != "" && !strings.Contains(err.Error(), tc.wantSub) {
+				t.Errorf("error = %q, want substring %q", err.Error(), tc.wantSub)
+			}
+			if strings.Contains(err.Error(), "super-secret-soap-key") {
+				t.Errorf("error leaked secret: %q", err.Error())
+			}
+		})
+	}
+}

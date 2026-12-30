@@ -1,0 +1,57 @@
+{
+  "Siri": {
+    "ServiceDelivery": {
+      "ResponseTimestamp": "2026-12-28T20:10:00+02:00",
+      "StopMonitoringDelivery": [
+        {
+          "ResponseTimestamp": "2026-12-28T20:10:00+02:00",
+          "Status": "true",
+          "MonitoredStopVisit": [
+            {
+              "RecordedAtTime": "2026-12-28T20:09:45+02:00",
+              "MonitoredVehicleJourney": {
+                "LineRef": "240",
+                "OperatorRef": "5",
+                "FramedVehicleJourneyRef": {
+                  "DataFrameRef": "2026-12-28",
+                  "DatedVehicleJourneyRef": "12345678"
+                },
+                "VehicleRef": "9876543",
+                "OriginAimedDepartureTime": "2026-12-28T19:30:00+02:00",
+                "VehicleLocation": {
+                  "Longitude": "34.7818",
+                  "Latitude": "32.0853"
+                },
+                "Bearing": "182.5",
+                "Velocity": "42",
+                "MonitoredCall": {
+                  "StopPointRef": "37350",
+                  "AimedArrivalTime": "2026-12-28T20:15:00+02:00",
+                  "ExpectedArrivalTime": "2026-12-28T20:16:30+02:00"
+                }
+              }
+            },
+            {
+              "RecordedAtTime": "2026-12-28T20:09:50+02:00",
+              "MonitoredVehicleJourney": {
+                "LineRef": "9001",
+                "OperatorRef": "2",
+                "FramedVehicleJourneyRef": {
+                  "DataFrameRef": "2026-12-28",
+                  "DatedVehicleJourneyRef": "87654321"
+                },
+                "VehicleRef": "RAIL-104",
+                "OriginAimedDepartureTime": "2026-12-28T19:45:00+02:00",
+                "MonitoredCall": {
+                  "StopPointRef": "37000",
+                  "AimedArrivalTime": "2026-12-28T20:20:00+02:00",
+                  "ExpectedArrivalTime": "2026-12-28T20:21:15+02:00"
+                }
+              }
+            }
+          ]
+        }
+      ]
+    }
+  }
+}

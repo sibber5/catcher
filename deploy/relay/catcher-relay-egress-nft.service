@@ -1,0 +1,14 @@
+[Unit]
+Description=Catcher Relay Isolated nftables Egress Firewall
+# Loads only the isolated `inet catcher_relay_egress` table without touching
+# /etc/nftables.conf, UFW, Docker, or co-hosted OCI firewall rules.
+After=network-pre.target ufw.service netfilter-persistent.service
+Before=catcher-relay.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/sbin/nft -f /etc/nftables.d/catcher-relay-egress.nft
+
+[Install]
+WantedBy=multi-user.target
