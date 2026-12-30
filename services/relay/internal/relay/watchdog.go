@@ -236,8 +236,7 @@ func sanitizeHeartbeatError(err error, heartbeatURL string) string {
 	}
 	redacted := netbind.RedactURLHostOnly(heartbeatURL)
 
-	var urlErr *url.Error
-	if errors.As(err, &urlErr) {
+	if urlErr, ok := errors.AsType[*url.Error](err); ok {
 		if urlErr.Err == nil {
 			return fmt.Sprintf("%s %s", urlErr.Op, redacted)
 		}

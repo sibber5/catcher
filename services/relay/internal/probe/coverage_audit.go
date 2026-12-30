@@ -14,7 +14,9 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
+	"unicode"
 
 	"github.com/sibber5/catcher/services/relay/internal/siri"
 )
@@ -65,6 +67,8 @@ type ModeCoverage struct {
 	TotalVisits               int            `json:"total_visits"`
 	VisitsWithGPS             int            `json:"visits_with_gps"`
 	VisitsWithExpectedArrival int            `json:"visits_with_expected_arrival"`
+	GPSCoveragePct            float64        `json:"gps_coverage_pct"`
+	ETACoveragePct            float64        `json:"eta_coverage_pct"`
 	RecommendedStatus         LiveFeedStatus `json:"recommended_status"`
 	FlaggedForRailProbe       bool           `json:"flagged_for_rail_probe"`
 	Notes                     string         `json:"notes,omitempty"`
@@ -79,6 +83,7 @@ type CoverageAuditReport struct {
 	Modes                             []ModeCoverage            `json:"modes"`
 	RecommendedByMode                 map[string]LiveFeedStatus `json:"recommended_by_mode"`
 	IsraelRailwaysFlaggedForRailProbe bool                      `json:"israel_railways_flagged_for_rail_probe"`
+	Warnings                          []string                  `json:"warnings,omitempty"`
 }
 
 type gtfsRouteMeta struct {
@@ -101,7 +106,7 @@ type modeAccumulator struct {
 // siri.OpenDecodedBody, joins LineRef -> routes.txt:route_id and
 // OperatorRef -> agency.txt:agency_id, classifies counts across Israeli transit
 // modes, and recommends a LiveFeedStatus per mode.
-func RunCoverageAudit(ctx context.Context, transport siri.SiriTransport, gtfsZipPath string) (CoverageAuditReport, error) {
+func RunCoverageAudit(ctx context.Context, transport siri.Transport, gtfsZipPath string) (CoverageAuditReport, error) {
 	if ctx == nil {
 		return CoverageAuditReport{}, errors.New("probe: context must not be nil")
 	}
@@ -146,7 +151,9 @@ func RunCoverageAudit(ctx context.Context, transport siri.SiriTransport, gtfsZip
 		}
 	}
 	for _, rt := range routes {
-		accs[rt.mode].totalRoutes++
+		if acc, ok := accs[rt.mode]; ok && acc != nil {
+			acc.totalRoutes++
+		}
 	}
 
 	report := CoverageAuditReport{
@@ -176,23 +183,36 @@ func RunCoverageAudit(ctx context.Context, transport siri.SiriTransport, gtfsZip
 			} else {
 				modeKey = rt.mode
 			}
-			accs[modeKey].matchedRoutes[lineRef] = struct{}{}
 		} else {
 			modeKey = classifyIsraelMode("", operatorRef, agencyName, "", "", "")
 		}
 
-		acc := accs[modeKey]
+		acc, ok := accs[modeKey]
+		if !ok || acc == nil {
+			continue
+		}
+		if hasRoute {
+			acc.matchedRoutes[lineRef] = struct{}{}
+		}
 		acc.totalVisits++
 		if v.HasLocation {
 			acc.visitsWithGPS++
 		}
-		if strings.TrimSpace(v.ExpectedArrivalTime) != "" {
+		if strings.TrimSpace(v.ExpectedArrivalTime) != "" || strings.TrimSpace(v.ExpectedDepartureTime) != "" {
 			acc.visitsWithETA++
 		}
 	}
 
+	if report.TotalVisits == 0 {
+		report.Warnings = append(report.Warnings,
+			"snapshot returned 0 visits (possible Shabbat, holiday, or overnight off-hours window; re-run during active weekday service before concluding missing live coverage)")
+	}
+
 	for _, spec := range israelModes {
-		acc := accs[spec.key]
+		acc, ok := accs[spec.key]
+		if !ok || acc == nil {
+			continue
+		}
 		status, flagged, notes := recommendModeStatus(spec.key, acc.visitsWithGPS, acc.visitsWithETA)
 		mc := ModeCoverage{
 			Mode:                      spec.key,
@@ -202,6 +222,8 @@ func RunCoverageAudit(ctx context.Context, transport siri.SiriTransport, gtfsZip
 			TotalVisits:               acc.totalVisits,
 			VisitsWithGPS:             acc.visitsWithGPS,
 			VisitsWithExpectedArrival: acc.visitsWithETA,
+			GPSCoveragePct:            pct(acc.visitsWithGPS, acc.totalVisits),
+			ETACoveragePct:            pct(acc.visitsWithETA, acc.totalVisits),
 			RecommendedStatus:         status,
 			FlaggedForRailProbe:       flagged,
 			Notes:                     notes,
@@ -248,17 +270,23 @@ func (r CoverageAuditReport) FormatMarkdown() string {
 	buf = fmt.Appendf(buf, "## Mode Coverage Audit\n\n")
 	buf = fmt.Appendf(buf, "Total visits: %d | Matched: %d | Unmatched: %d\n\n",
 		r.TotalVisits, r.MatchedVisits, r.UnmatchedVisits)
+	if len(r.Warnings) > 0 {
+		for _, w := range r.Warnings {
+			buf = fmt.Appendf(buf, "> **Warning:** %s\n\n", w)
+		}
+	}
 	buf = fmt.Appendf(buf, "| Mode | GTFS Routes | Matched Routes | Visits | GPS Visits | ETA Visits | Recommended Status | Rail Probe Flag |\n")
 	buf = fmt.Appendf(buf, "| :--- | ---: | ---: | ---: | ---: | ---: | :--- | :---: |\n")
 	for _, m := range r.Modes {
-		buf = fmt.Appendf(buf, "| %s | %d | %d | %d | %d | %d | `%s` | %t |\n",
+		buf = fmt.Appendf(buf, "| %s | %d | %d | %d | %d (%.1f%%) | %d (%.1f%%) | `%s` | %t |\n",
 			m.DisplayName, m.TotalRoutes, m.MatchedRoutes, m.TotalVisits,
-			m.VisitsWithGPS, m.VisitsWithExpectedArrival, liveFeedStatusLabel(m.RecommendedStatus), m.FlaggedForRailProbe)
+			m.VisitsWithGPS, m.GPSCoveragePct, m.VisitsWithExpectedArrival, m.ETACoveragePct,
+			liveFeedStatusLabel(m.RecommendedStatus), m.FlaggedForRailProbe)
 	}
 	return string(buf)
 }
 
-func parseTransportVisits(transport siri.SiriTransport, contentType string, r io.Reader) ([]siri.Visit, error) {
+func parseTransportVisits(transport siri.Transport, contentType string, r io.Reader) ([]siri.Visit, error) {
 	if transport.Name() == "soap" || strings.Contains(strings.ToLower(contentType), "xml") {
 		return siri.ParseSOAPVisits(r)
 	}
@@ -267,7 +295,7 @@ func parseTransportVisits(transport siri.SiriTransport, contentType string, r io
 
 func loadGTFSModeIndex(zipPath string) (agencies map[string]string, routes map[string]gtfsRouteMeta, retErr error) {
 	cleaned := filepath.Clean(zipPath)
-	f, err := os.Open(cleaned) //nolint:gosec // G304: zipPath is an explicit caller-provided GTFS archive path.
+	f, err := os.Open(cleaned)
 	if err != nil {
 		return nil, nil, fmt.Errorf("probe: open gtfs archive %q: %w", cleaned, err)
 	}
@@ -406,19 +434,22 @@ func classifyIsraelMode(routeType, agencyID, agencyName, routeLongName, routeSho
 		strings.Contains(agencyLower, "railway") {
 		return modeIsraelRailways
 	}
-	if strings.Contains(agencyLower, "cfir") ||
+	if agencyID == "21" ||
+		strings.Contains(agencyLower, "cfir") ||
 		strings.Contains(agencyLower, "כפיר") ||
 		strings.Contains(agencyLower, "citypass") ||
 		strings.Contains(agencyLower, "סיטיפס") ||
 		(routeType == "0" && (strings.Contains(agencyLower, "jerusalem") || strings.Contains(agencyLower, "ירושלים") || strings.Contains(routeText, "ירושלים"))) {
 		return modeCfir
 	}
-	if strings.Contains(agencyLower, "dankal") ||
+	if agencyID == "22" ||
+		strings.Contains(agencyLower, "dankal") ||
 		strings.Contains(agencyLower, "דנקל") ||
 		strings.Contains(agencyLower, "tevel") ||
 		strings.Contains(agencyLower, "תבל") ||
-		strings.Contains(agencyLower, "nta") ||
+		containsWordToken(agencyLower, "nta") ||
 		strings.Contains(agencyLower, "נת\"ע") ||
+		strings.Contains(agencyLower, "נת\u05f4ע") ||
 		(routeType == "0" && (strings.Contains(agencyLower, "tel aviv") || strings.Contains(agencyLower, "תל אביב") || strings.Contains(agencyLower, "גוש דן") || strings.Contains(agencyLower, "gush dan"))) {
 		return modeDankal
 	}
@@ -426,10 +457,56 @@ func classifyIsraelMode(routeType, agencyID, agencyName, routeLongName, routeSho
 		strings.Contains(agencyLower, "מטרונית") ||
 		strings.Contains(routeText, "metronit") ||
 		strings.Contains(routeText, "מטרונית") ||
-		strings.Contains(routeText, "brt") {
+		containsWordToken(routeText, "brt") ||
+		isSuperbusHaifaMetronit(routeType, agencyID, routeShortName, routeLongName, routeDesc) {
 		return modeMetronit
 	}
 	return modeBuses
+}
+
+func containsWordToken(text, want string) bool {
+	tokens := strings.FieldsFunc(text, func(r rune) bool {
+		return !unicode.IsLetter(r) && !unicode.IsDigit(r)
+	})
+	return slices.Contains(tokens, want)
+}
+
+func isSuperbusHaifaMetronit(routeType, agencyID, routeShortName, routeLongName, routeDesc string) bool {
+	if agencyID != "16" || routeType != "3" {
+		return false
+	}
+	switch strings.TrimSpace(routeShortName) {
+	case "1", "2", "3", "4", "5", "5א":
+	default:
+		return false
+	}
+	areaText := strings.ToLower(routeLongName + " " + routeDesc)
+	for _, kw := range []string{
+		"חיפה",
+		"קריות",
+		"קריית מוצקין",
+		"קרית מוצקין",
+		"קריית ביאליק",
+		"קרית ביאליק",
+		"קריית ים",
+		"קרית ים",
+		"קריית אתא",
+		"קרית אתא",
+		"קריית חיים",
+		"קרית חיים",
+		"מרכזית המפרץ",
+		"חוף הכרמל",
+		"בת גלים",
+		"מטרונית",
+		"haifa",
+		"krayot",
+		"metronit",
+	} {
+		if strings.Contains(areaText, kw) {
+			return true
+		}
+	}
+	return false
 }
 
 func openBOMStrippedZipCSV(f *zip.File) (*csv.Reader, map[string]int, io.Closer, error) {

@@ -6,11 +6,14 @@ package main
 import (
 	"fmt"
 	"net/http"
+	"net/url"
+	"strings"
 	"time"
 
 	"github.com/spf13/cobra"
 
 	"github.com/sibber5/catcher/services/relay/internal/gtfs"
+	"github.com/sibber5/catcher/services/relay/internal/netbind"
 	"github.com/sibber5/catcher/services/relay/internal/probe"
 )
 
@@ -18,6 +21,21 @@ const (
 	defaultGTFSAttempts       = 3
 	defaultGTFSAttemptTimeout = 5 * time.Minute
 )
+
+func validateHTTPSURL(flagName, rawURL string) error {
+	trimmed := strings.TrimSpace(rawURL)
+	if trimmed == "" {
+		return fmt.Errorf("%s must not be empty", flagName)
+	}
+	parsed, err := url.Parse(trimmed)
+	if err != nil {
+		return fmt.Errorf("invalid %s: %s", flagName, netbind.SafeError(err))
+	}
+	if !strings.EqualFold(parsed.Scheme, "https") || parsed.Host == "" || parsed.Hostname() == "" {
+		return fmt.Errorf("%s must be a valid https URL with non-empty host", flagName)
+	}
+	return nil
+}
 
 func newGTFSAuditCmd(rootOpts *rootOptions) *cobra.Command {
 	var (
@@ -38,6 +56,16 @@ func newGTFSAuditCmd(rootOpts *rootOptions) *cobra.Command {
 			if attemptTimeout <= 0 {
 				return newUsageError(fmt.Errorf("--attempt-timeout must be positive (got %s)", attemptTimeout))
 			}
+			primaryURL = strings.TrimSpace(primaryURL)
+			if err := validateHTTPSURL("--primary-url", primaryURL); err != nil {
+				return newUsageError(err)
+			}
+			fallbackURL = strings.TrimSpace(fallbackURL)
+			if fallbackURL != "" {
+				if err := validateHTTPSURL("--fallback-url", fallbackURL); err != nil {
+					return newUsageError(err)
+				}
+			}
 
 			primaryClient, err := newUpstreamClientWithPlainHTTP(rootOpts, false, true, attemptTimeout)
 			if err != nil {
@@ -54,7 +82,7 @@ func newGTFSAuditCmd(rootOpts *rootOptions) *cobra.Command {
 				defer fallbackClient.CloseIdleConnections()
 			}
 
-			report, err := probe.RunGTFSAudit(commandContext(cmd), probe.GTFSAuditConfig{
+			report, err := probe.RunGTFSAudit(cmd.Context(), probe.GTFSAuditConfig{
 				PrimaryURL:  primaryURL,
 				FallbackURL: fallbackURL,
 				Attempts:    attempts,

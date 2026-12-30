@@ -53,10 +53,10 @@ func newAlertsAuditCmd(rootOpts *rootOptions) *cobra.Command {
 
 			fetcher, err := alerts.NewFetcher(client, alertsURL, authHeaderName, authHeaderValue)
 			if err != nil {
-				return scrubError(err, authHeaderValue)
+				return newUsageError(scrubError(err, authHeaderValue))
 			}
 
-			report, fixtures, err := probe.RunAlertsAudit(commandContext(cmd), fetcher, maxFixtures)
+			report, fixtures, err := probe.RunAlertsAudit(cmd.Context(), fetcher, maxFixtures)
 			if err != nil {
 				return scrubError(err, authHeaderValue)
 			}

@@ -240,9 +240,10 @@ func (f *Fetcher) doFetch(ctx context.Context, rawURL string, source FetchSource
 	}
 
 	if source == SourcePrimary && resp.StatusCode == http.StatusNotModified {
-		drainErr := drainAndCloseBody(resp.Body)
-		if drainErr != nil {
-			return FetchResult{}, fmt.Errorf("gtfs %s: close 304 response body: %s", source, netbind.SafeError(drainErr))
+		drainErr := drainBody(resp.Body)
+		closeErr := resp.Body.Close()
+		if cleanupErr := errors.Join(drainErr, closeErr); cleanupErr != nil {
+			return FetchResult{}, fmt.Errorf("gtfs %s: close 304 response body: %s", source, netbind.SafeError(cleanupErr))
 		}
 		return FetchResult{
 			Body:          nil,
@@ -260,19 +261,20 @@ func (f *Fetcher) doFetch(ctx context.Context, rawURL string, source FetchSource
 		StatusCode: resp.StatusCode,
 		Source:     source,
 	}
-	if cleanupErr := drainAndCloseBody(resp.Body); cleanupErr != nil {
+	drainErr := drainBody(resp.Body)
+	closeErr := resp.Body.Close()
+	if cleanupErr := errors.Join(drainErr, closeErr); cleanupErr != nil {
 		return FetchResult{}, fmt.Errorf("%w (cleanup: %s)", statusErr, netbind.SafeError(cleanupErr))
 	}
 	return FetchResult{}, statusErr
 }
 
-func drainAndCloseBody(body io.ReadCloser) error {
+func drainBody(body io.Reader) error {
 	if body == nil {
 		return nil
 	}
-	_, drainErr := io.Copy(io.Discard, io.LimitReader(body, maxErrorBodyDrain))
-	closeErr := body.Close()
-	return errors.Join(drainErr, closeErr)
+	_, err := io.Copy(io.Discard, io.LimitReader(body, maxErrorBodyDrain))
+	return err
 }
 
 func validateHTTPURL(rawURL, label string) (*url.URL, error) {

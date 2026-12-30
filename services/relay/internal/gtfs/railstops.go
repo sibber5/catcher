@@ -42,7 +42,7 @@ func ExtractRailStops(zipPath string) (stations []RailStation, retErr error) {
 		return nil, errors.New("gtfs: zipPath must not be empty")
 	}
 
-	f, err := os.Open(cleaned) //nolint:gosec // G304: zipPath is an explicit caller-provided GTFS archive path.
+	f, err := os.Open(cleaned)
 	if err != nil {
 		return nil, fmt.Errorf("gtfs: open archive %q: %w", cleaned, err)
 	}
@@ -81,14 +81,24 @@ func ExtractRailStopsFromReader(r io.ReaderAt, size int64) ([]RailStation, error
 		files[zf.Name] = zf
 	}
 
-	required := []string{"routes.txt", "trips.txt", "stop_times.txt", "stops.txt"}
-	for _, name := range required {
-		if _, ok := files[name]; !ok {
-			return nil, fmt.Errorf("gtfs: missing required file %q in archive", name)
-		}
+	routesFile, ok := files["routes.txt"]
+	if !ok || routesFile == nil {
+		return nil, errors.New(`gtfs: missing required file "routes.txt" in archive`)
+	}
+	tripsFile, ok := files["trips.txt"]
+	if !ok || tripsFile == nil {
+		return nil, errors.New(`gtfs: missing required file "trips.txt" in archive`)
+	}
+	stopTimesFile, ok := files["stop_times.txt"]
+	if !ok || stopTimesFile == nil {
+		return nil, errors.New(`gtfs: missing required file "stop_times.txt" in archive`)
+	}
+	stopsFile, ok := files["stops.txt"]
+	if !ok || stopsFile == nil {
+		return nil, errors.New(`gtfs: missing required file "stops.txt" in archive`)
 	}
 
-	railRoutes, err := scanRailRoutes(files["routes.txt"])
+	railRoutes, err := scanRailRoutes(routesFile)
 	if err != nil {
 		return nil, err
 	}
@@ -96,7 +106,7 @@ func ExtractRailStopsFromReader(r io.ReaderAt, size int64) ([]RailStation, error
 		return []RailStation{}, nil
 	}
 
-	railTrips, err := scanRailTrips(files["trips.txt"], railRoutes)
+	railTrips, err := scanRailTrips(tripsFile, railRoutes)
 	if err != nil {
 		return nil, err
 	}
@@ -104,7 +114,7 @@ func ExtractRailStopsFromReader(r io.ReaderAt, size int64) ([]RailStation, error
 		return []RailStation{}, nil
 	}
 
-	railStopIDs, err := scanRailStopIDs(files["stop_times.txt"], railTrips)
+	railStopIDs, err := scanRailStopIDs(stopTimesFile, railTrips)
 	if err != nil {
 		return nil, err
 	}
@@ -112,7 +122,7 @@ func ExtractRailStopsFromReader(r io.ReaderAt, size int64) ([]RailStation, error
 		return []RailStation{}, nil
 	}
 
-	return scanRailStops(files["stops.txt"], railStopIDs)
+	return scanRailStops(stopsFile, railStopIDs)
 }
 
 func openBOMStrippedCSV(f *zip.File) (*csv.Reader, map[string]int, io.Closer, error) {

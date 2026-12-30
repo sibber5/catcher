@@ -30,17 +30,22 @@ const (
 
 var (
 	emailRegexp = regexp.MustCompile(`(?i)[a-z0-9._%+\-]+@[a-z0-9.\-]+\.[a-z]{2,}`)
-	phoneRegexp = regexp.MustCompile(`(?:\+[1-9]\d{0,2}[-.\s]?\(?\d{1,4}\)?(?:[-.\s]?\d{2,4}){2,3}\b|\b0(?:[23489]|[57]\d)[-.\s]?\d{3}[-.\s]?\d{4}\b|\b1[-.\s]?[78]00(?:[-.\s]?\d{2,3}){2,3}\b|\(\d{2,3}\)[-.\s]?\d{3}[-.\s]?\d{4}\b|\b\d{3}[-.\s]\d{3}[-.\s]\d{4}\b)`)
+	phoneRegexp = regexp.MustCompile(`(?:\+[1-9]\d{0,2}[-.\s]?\(?\d{1,4}\)?(?:[-.\s]?\d{2,4}){2,3}\b|\b0(?:[23489]|[57]\d)[-.\s]?(?:\d{3}[-.\s]?\d{4}|\d{4}[-.\s]?\d{3})\b|\b1[-.\s]?[78]00(?:[-.\s]?\d{2,3}){2,3}\b|\(\d{2,3}\)[-.\s]?(?:\d{3}[-.\s]?\d{4}|\d{4}[-.\s]?\d{3})\b|\b\d{3}[-.\s]\d{3}[-.\s]\d{4}\b)`)
 )
 
 // AuditSummary reports GTFS-RT Service Alerts informed_entity completeness
 // statistics and language breakdown for a single feed snapshot.
 type AuditSummary struct {
 	TotalAlerts             int
+	UniqueAlerts            int
 	WithRouteID             int
 	WithStopID              int
+	WithAgencyID            int
+	WithTripID              int
 	MissingRouteID          int
 	MissingStopID           int
+	UniqueMissingRouteID    int
+	UniqueMissingStopID     int
 	MissingBothRouteAndStop int
 	PctMissingRouteID       float64
 	PctMissingStopID        float64
@@ -57,9 +62,11 @@ type SanitizedAlert struct {
 	Language        string
 	RouteIDs        []string
 	StopIDs         []string
+	AgencyIDs       []string
 	ActivePeriods   [][2]uint64
 	Cause           string
 	Effect          string
+	SeverityLevel   string
 }
 
 // AuditFeed decodes a GTFS-RT FeedMessage protobuf payload, computes
@@ -86,6 +93,8 @@ func AuditFeed(rawProtobuf []byte, maxFixtures int) (AuditSummary, []SanitizedAl
 	}
 
 	seenHashes := make(map[[32]byte]struct{})
+	seenMissingRouteHashes := make(map[[32]byte]struct{})
+	seenMissingStopHashes := make(map[[32]byte]struct{})
 	capHint := min(maxFixtures, len(feed.GetEntity()))
 	hebrewFixtures := make([]SanitizedAlert, 0, capHint)
 	otherFixtures := make([]SanitizedAlert, 0, capHint)
@@ -101,7 +110,7 @@ func AuditFeed(rawProtobuf []byte, maxFixtures int) (AuditSummary, []SanitizedAl
 
 		summary.TotalAlerts++
 
-		routeIDs, stopIDs := extractEntitySelectors(alert.GetInformedEntity())
+		routeIDs, stopIDs, agencyIDs, hasTripID := extractEntitySelectors(alert.GetInformedEntity())
 		hasRoute := len(routeIDs) > 0
 		hasStop := len(stopIDs) > 0
 
@@ -114,6 +123,12 @@ func AuditFeed(rawProtobuf []byte, maxFixtures int) (AuditSummary, []SanitizedAl
 			summary.WithStopID++
 		} else {
 			summary.MissingStopID++
+		}
+		if len(agencyIDs) > 0 {
+			summary.WithAgencyID++
+		}
+		if hasTripID {
+			summary.WithTripID++
 		}
 		if !hasRoute && !hasStop {
 			summary.MissingBothRouteAndStop++
@@ -128,10 +143,23 @@ func AuditFeed(rawProtobuf []byte, maxFixtures int) (AuditSummary, []SanitizedAl
 		summary.LanguageCounts[lang]++
 
 		hash := sha256.Sum256([]byte(normalizeForHash(headerScrubbed, descScrubbed)))
+		if !hasRoute {
+			if _, dup := seenMissingRouteHashes[hash]; !dup {
+				seenMissingRouteHashes[hash] = struct{}{}
+				summary.UniqueMissingRouteID++
+			}
+		}
+		if !hasStop {
+			if _, dup := seenMissingStopHashes[hash]; !dup {
+				seenMissingStopHashes[hash] = struct{}{}
+				summary.UniqueMissingStopID++
+			}
+		}
 		if _, dup := seenHashes[hash]; dup {
 			continue
 		}
 		seenHashes[hash] = struct{}{}
+		summary.UniqueAlerts++
 
 		fixture := SanitizedAlert{
 			ID:              entity.GetId(),
@@ -140,9 +168,11 @@ func AuditFeed(rawProtobuf []byte, maxFixtures int) (AuditSummary, []SanitizedAl
 			Language:        lang,
 			RouteIDs:        routeIDs,
 			StopIDs:         stopIDs,
+			AgencyIDs:       agencyIDs,
 			ActivePeriods:   extractActivePeriods(alert),
 			Cause:           alert.GetCause().String(),
 			Effect:          alert.GetEffect().String(),
+			SeverityLevel:   alert.GetSeverityLevel().String(),
 		}
 
 		if lang == langHebrew {
@@ -165,9 +195,10 @@ func AuditFeed(rawProtobuf []byte, maxFixtures int) (AuditSummary, []SanitizedAl
 	return summary, fixtures, nil
 }
 
-func extractEntitySelectors(selectors []*gtfs.EntitySelector) (routeIDs, stopIDs []string) {
+func extractEntitySelectors(selectors []*gtfs.EntitySelector) (routeIDs, stopIDs, agencyIDs []string, hasTripID bool) {
 	seenRoutes := make(map[string]struct{})
 	seenStops := make(map[string]struct{})
+	seenAgencies := make(map[string]struct{})
 
 	for _, ie := range selectors {
 		if ie == nil {
@@ -191,14 +222,29 @@ func extractEntitySelectors(selectors []*gtfs.EntitySelector) (routeIDs, stopIDs
 				stopIDs = append(stopIDs, stopID)
 			}
 		}
+
+		agencyID := strings.TrimSpace(ie.GetAgencyId())
+		if agencyID != "" {
+			if _, ok := seenAgencies[agencyID]; !ok {
+				seenAgencies[agencyID] = struct{}{}
+				agencyIDs = append(agencyIDs, agencyID)
+			}
+		}
+
+		if strings.TrimSpace(ie.GetTrip().GetTripId()) != "" {
+			hasTripID = true
+		}
 	}
-	return routeIDs, stopIDs
+	return routeIDs, stopIDs, agencyIDs, hasTripID
 }
 
 func extractActivePeriods(alert *gtfs.Alert) [][2]uint64 {
-	periods := alert.GetActivePeriod()
+	periods := alert.GetImpactPeriod()
 	if len(periods) == 0 {
-		periods = alert.GetImpactPeriod()
+		periods = alert.GetCommunicationPeriod()
+	}
+	if len(periods) == 0 {
+		periods = alert.GetActivePeriod() //nolint:staticcheck // SA1019: GTFS-RT v2.0 producers (including MOT Israel) still emit deprecated active_period.
 	}
 	if len(periods) == 0 {
 		return nil

@@ -75,9 +75,9 @@ func mustMarshalFeed(t *testing.T, timestamp uint64, entities []*gtfs.FeedEntity
 
 	msg := &gtfs.FeedMessage{
 		Header: &gtfs.FeedHeader{
-			GtfsRealtimeVersion: proto.String("2.0"),
+			GtfsRealtimeVersion: new("2.0"),
 			Incrementality:      gtfs.FeedHeader_FULL_DATASET.Enum(),
-			Timestamp:           proto.Uint64(timestamp),
+			Timestamp:           new(timestamp),
 		},
 		Entity: entities,
 	}
@@ -155,21 +155,21 @@ func TestFetcher_StreamsProtobufAndRedactsErrors(t *testing.T) {
 	t.Parallel()
 
 	const (
-		authHeader = "X-API-Key"
+		authHeader = "X-Api-Key"
 		authSecret = "super-secret-alerts-key"
 	)
 
 	feedBytes := mustMarshalFeed(t, 1735417200, []*gtfs.FeedEntity{
 		{
-			Id: proto.String("alert-1"),
+			Id: new("alert-1"),
 			Alert: &gtfs.Alert{
 				HeaderText: &gtfs.TranslatedString{
 					Translation: []*gtfs.TranslatedString_Translation{
-						{Text: proto.String("שינוי מסלול בקו 5"), Language: proto.String("he")},
+						{Text: new("שינוי מסלול בקו 5"), Language: new("he")},
 					},
 				},
 				InformedEntity: []*gtfs.EntitySelector{
-					{RouteId: proto.String("5"), StopId: proto.String("21455")},
+					{RouteId: new("5"), StopId: new("21455")},
 				},
 			},
 		},
@@ -281,22 +281,22 @@ func TestAuditFeed_ComputesCompletenessAndExportsSanitizedHebrewFixtures(t *test
 	const feedTS uint64 = 1735418000
 	raw := mustMarshalFeed(t, feedTS, []*gtfs.FeedEntity{
 		{
-			Id: proto.String("he-both"),
+			Id: new("he-both"),
 			Alert: &gtfs.Alert{
 				HeaderText: &gtfs.TranslatedString{
 					Translation: []*gtfs.TranslatedString_Translation{
-						{Text: proto.String("שינוי תחנה בקו 480"), Language: proto.String("he")},
+						{Text: new("שינוי תחנה בקו 480"), Language: new("he")},
 					},
 				},
 				DescriptionText: &gtfs.TranslatedString{
 					Translation: []*gtfs.TranslatedString_Translation{
-						{Text: proto.String("תחנה 21455 סגורה זמנית"), Language: proto.String("he")},
+						{Text: new("תחנה 21455 סגורה זמנית"), Language: new("he")},
 					},
 				},
 				InformedEntity: []*gtfs.EntitySelector{
-					{RouteId: proto.String("480"), StopId: proto.String("21455")},
+					{RouteId: new("480"), StopId: new("21455")},
 				},
-				ActivePeriod: []*gtfs.TimeRange{
+				ActivePeriod: []*gtfs.TimeRange{ //nolint:staticcheck // SA1019: verify backwards-compatibility parsing of GTFS-RT v2.0 active_period.
 					{Start: proto.Uint64(1735410000), End: proto.Uint64(1735420000)},
 				},
 				Cause:  gtfs.Alert_CONSTRUCTION.Enum(),
@@ -304,42 +304,42 @@ func TestAuditFeed_ComputesCompletenessAndExportsSanitizedHebrewFixtures(t *test
 			},
 		},
 		{
-			Id: proto.String("he-route-only"),
+			Id: new("he-route-only"),
 			Alert: &gtfs.Alert{
 				HeaderText: &gtfs.TranslatedString{
 					Translation: []*gtfs.TranslatedString_Translation{
-						{Text: proto.String("עיכובים בקו 5"), Language: proto.String("he")},
+						{Text: new("עיכובים בקו 5"), Language: new("he")},
 					},
 				},
 				InformedEntity: []*gtfs.EntitySelector{
-					{RouteId: proto.String("5")},
+					{RouteId: new("5")},
 				},
 			},
 		},
 		{
-			Id: proto.String("he-text-only"),
+			Id: new("he-text-only"),
 			Alert: &gtfs.Alert{
 				HeaderText: &gtfs.TranslatedString{
 					Translation: []*gtfs.TranslatedString_Translation{
-						{Text: proto.String("הודעה כללית לנוסעים")},
+						{Text: new("הודעה כללית לנוסעים")},
 					},
 				},
 				DescriptionText: &gtfs.TranslatedString{
 					Translation: []*gtfs.TranslatedString_Translation{
-						{Text: proto.String("לפרטים חייגו 050-1234567 או כתבו ל-test@example.com בתאריך 02-12-2026")},
+						{Text: new("לפרטים חייגו 050-1234567 או כתבו ל-test@example.com בתאריך 02-12-2026")},
 					},
 				},
 				InformedEntity: []*gtfs.EntitySelector{
-					{AgencyId: proto.String("3")},
+					{AgencyId: new("3")},
 				},
 			},
 		},
 		{
-			Id: proto.String("ar-text-only"),
+			Id: new("ar-text-only"),
 			Alert: &gtfs.Alert{
 				HeaderText: &gtfs.TranslatedString{
 					Translation: []*gtfs.TranslatedString_Translation{
-						{Text: proto.String("إلغاء مؤقت للرحلات")},
+						{Text: new("إلغاء مؤقت للرحلات")},
 					},
 				},
 			},
@@ -426,31 +426,31 @@ func TestAuditFeed_DeduplicatesAndPrioritizesHebrewFixtures(t *testing.T) {
 
 	entities := []*gtfs.FeedEntity{
 		{
-			Id: proto.String("en-1"),
+			Id: new("en-1"),
 			Alert: &gtfs.Alert{
 				HeaderText: &gtfs.TranslatedString{
 					Translation: []*gtfs.TranslatedString_Translation{
-						{Text: proto.String("English detour notice"), Language: proto.String("en")},
+						{Text: new("English detour notice"), Language: new("en")},
 					},
 				},
 			},
 		},
 		{
-			Id: proto.String("he-dup-a"),
+			Id: new("he-dup-a"),
 			Alert: &gtfs.Alert{
 				HeaderText: &gtfs.TranslatedString{
 					Translation: []*gtfs.TranslatedString_Translation{
-						{Text: proto.String("שינוי מסלול קו 10"), Language: proto.String("he")},
+						{Text: new("שינוי מסלול קו 10"), Language: new("he")},
 					},
 				},
 			},
 		},
 		{
-			Id: proto.String("he-dup-b"),
+			Id: new("he-dup-b"),
 			Alert: &gtfs.Alert{
 				HeaderText: &gtfs.TranslatedString{
 					Translation: []*gtfs.TranslatedString_Translation{
-						{Text: proto.String("  שינוי   מסלול קו 10 "), Language: proto.String("he")},
+						{Text: new("  שינוי   מסלול קו 10 "), Language: new("he")},
 					},
 				},
 			},
@@ -459,11 +459,11 @@ func TestAuditFeed_DeduplicatesAndPrioritizesHebrewFixtures(t *testing.T) {
 
 	for i := range 5 {
 		entities = append(entities, &gtfs.FeedEntity{
-			Id: proto.String(fmt.Sprintf("he-extra-%d", i)),
+			Id: new(fmt.Sprintf("he-extra-%d", i)),
 			Alert: &gtfs.Alert{
 				HeaderText: &gtfs.TranslatedString{
 					Translation: []*gtfs.TranslatedString_Translation{
-						{Text: proto.String(fmt.Sprintf("הודעה %d על שיבושים בקו %d", i, 100+i)), Language: proto.String("he")},
+						{Text: new(fmt.Sprintf("הודעה %d על שיבושים בקו %d", i, 100+i)), Language: new("he")},
 					},
 				},
 			},
@@ -510,17 +510,17 @@ func TestAuditFeed_EmptyFeedAndTripRouteFallback(t *testing.T) {
 
 	raw := mustMarshalFeed(t, 1735420000, []*gtfs.FeedEntity{
 		{
-			Id: proto.String("trip-route-only"),
+			Id: new("trip-route-only"),
 			Alert: &gtfs.Alert{
 				HeaderText: &gtfs.TranslatedString{
 					Translation: []*gtfs.TranslatedString_Translation{
-						{Text: proto.String("שיבוש בנסיעה"), Language: proto.String("he")},
+						{Text: new("שיבוש בנסיעה"), Language: new("he")},
 					},
 				},
 				InformedEntity: []*gtfs.EntitySelector{
 					{
 						Trip: &gtfs.TripDescriptor{
-							RouteId: proto.String("901"),
+							RouteId: new("901"),
 						},
 					},
 				},
@@ -585,6 +585,11 @@ func TestAuditFeed_ScrubsSingleDigitCountryCodesAndTwoDigitAreaCodes(t *testing.
 			want: "חייגו <REDACTED_PHONE>",
 		},
 		{
+			name: "israel 4+3 landline formatting",
+			in:   "מוקד מידע 02-1234-567 או (02) 1234-567",
+			want: "מוקד מידע <REDACTED_PHONE> או <REDACTED_PHONE>",
+		},
+		{
 			name: "preserves date route and stop ids",
 			in:   "קו 480 תחנה 21455 בתאריך 02-12-2026",
 			want: "קו 480 תחנה 21455 בתאריך 02-12-2026",
@@ -602,11 +607,11 @@ func TestAuditFeed_ScrubsSingleDigitCountryCodesAndTwoDigitAreaCodes(t *testing.
 
 			raw := mustMarshalFeed(t, 1735421000, []*gtfs.FeedEntity{
 				{
-					Id: proto.String("pii-case"),
+					Id: new("pii-case"),
 					Alert: &gtfs.Alert{
 						HeaderText: &gtfs.TranslatedString{
 							Translation: []*gtfs.TranslatedString_Translation{
-								{Text: proto.String(tc.in), Language: proto.String("he")},
+								{Text: new(tc.in), Language: new("he")},
 							},
 						},
 					},
@@ -624,5 +629,85 @@ func TestAuditFeed_ScrubsSingleDigitCountryCodesAndTwoDigitAreaCodes(t *testing.
 				t.Errorf("HeaderText = %q, want %q", got, tc.want)
 			}
 		})
+	}
+}
+
+func TestAuditFeed_TracksUniqueMissingAndMetadataFields(t *testing.T) {
+	t.Parallel()
+
+	raw := mustMarshalFeed(t, 1735422000, []*gtfs.FeedEntity{
+		{
+			Id: new("dup-1"),
+			Alert: &gtfs.Alert{
+				SeverityLevel: gtfs.Alert_SEVERE.Enum(),
+				InformedEntity: []*gtfs.EntitySelector{
+					{AgencyId: new("3")},
+				},
+				HeaderText: &gtfs.TranslatedString{
+					Translation: []*gtfs.TranslatedString_Translation{
+						{Text: new("שיבוש כללי"), Language: new("he")},
+					},
+				},
+			},
+		},
+		{
+			Id: new("dup-2"),
+			Alert: &gtfs.Alert{
+				SeverityLevel: gtfs.Alert_SEVERE.Enum(),
+				InformedEntity: []*gtfs.EntitySelector{
+					{AgencyId: new("3")},
+				},
+				HeaderText: &gtfs.TranslatedString{
+					Translation: []*gtfs.TranslatedString_Translation{
+						{Text: new("  שיבוש   כללי "), Language: new("he")},
+					},
+				},
+			},
+		},
+		{
+			Id: new("trip-1"),
+			Alert: &gtfs.Alert{
+				SeverityLevel: gtfs.Alert_WARNING.Enum(),
+				InformedEntity: []*gtfs.EntitySelector{
+					{
+						AgencyId: new("5"),
+						RouteId:  new("101"),
+						StopId:   new("21455"),
+						Trip:     &gtfs.TripDescriptor{TripId: new("T-99")},
+					},
+				},
+				HeaderText: &gtfs.TranslatedString{
+					Translation: []*gtfs.TranslatedString_Translation{
+						{Text: new("עיכוב בנסיעה"), Language: new("he")},
+					},
+				},
+			},
+		},
+	})
+
+	summary, fixtures, err := alerts.AuditFeed(raw, 10)
+	if err != nil {
+		t.Fatalf("AuditFeed() error = %v", err)
+	}
+	if summary.TotalAlerts != 3 || summary.UniqueAlerts != 2 {
+		t.Fatalf("TotalAlerts=%d UniqueAlerts=%d, want 3 / 2", summary.TotalAlerts, summary.UniqueAlerts)
+	}
+	if summary.MissingRouteID != 2 || summary.UniqueMissingRouteID != 1 {
+		t.Fatalf("MissingRouteID=%d UniqueMissingRouteID=%d, want 2 / 1", summary.MissingRouteID, summary.UniqueMissingRouteID)
+	}
+	if summary.MissingStopID != 2 || summary.UniqueMissingStopID != 1 {
+		t.Fatalf("MissingStopID=%d UniqueMissingStopID=%d, want 2 / 1", summary.MissingStopID, summary.UniqueMissingStopID)
+	}
+	if summary.WithAgencyID != 3 || summary.WithTripID != 1 {
+		t.Fatalf("WithAgencyID=%d WithTripID=%d, want 3 / 1", summary.WithAgencyID, summary.WithTripID)
+	}
+	if len(fixtures) != 2 {
+		t.Fatalf("len(fixtures) = %d, want 2", len(fixtures))
+	}
+	if fixtures[0].SeverityLevel != "SEVERE" || len(fixtures[0].AgencyIDs) != 1 || fixtures[0].AgencyIDs[0] != "3" {
+		t.Errorf("unexpected fixtures[0]: %+v", fixtures[0])
+	}
+	if fixtures[1].SeverityLevel != "WARNING" || len(fixtures[1].AgencyIDs) != 1 || fixtures[1].AgencyIDs[0] != "5" {
+		t.Errorf("unexpected fixtures[1]: %+v", fixtures[1])
 	}
 }

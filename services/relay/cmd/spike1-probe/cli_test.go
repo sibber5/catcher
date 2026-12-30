@@ -24,7 +24,6 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	"github.com/sibber5/catcher/services/relay/internal/alerts"
-	"github.com/sibber5/catcher/services/relay/internal/netbind"
 	"github.com/sibber5/catcher/services/relay/internal/probe"
 	"github.com/sibber5/catcher/services/relay/internal/siri"
 	"github.com/sibber5/catcher/services/relay/internal/version"
@@ -264,12 +263,12 @@ func TestCLI_WireAuditAndAlertsAuditAgainstMockServers(t *testing.T) {
 	descHe := "פרטים בטלפון 050-123-4567 או info@example.com"
 	feedMsg := &gtfsrt.FeedMessage{
 		Header: &gtfsrt.FeedHeader{
-			GtfsRealtimeVersion: proto.String("2.0"),
+			GtfsRealtimeVersion: new("2.0"),
 			Timestamp:           proto.Uint64(1774590000),
 		},
 		Entity: []*gtfsrt.FeedEntity{
 			{
-				Id: proto.String("alert-1"),
+				Id: new("alert-1"),
 				Alert: &gtfsrt.Alert{
 					HeaderText: &gtfsrt.TranslatedString{
 						Translation: []*gtfsrt.TranslatedString_Translation{
@@ -436,7 +435,9 @@ func TestCLI_CoverageAuditAndGTFSAuditAgainstMockServers(t *testing.T) {
 	if readErr != nil {
 		t.Fatalf("read test gtfs zip: %v", readErr)
 	}
+	var gtfsPlainHits atomic.Int32
 	gtfsSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gtfsPlainHits.Add(1)
 		if r.Header.Get("If-None-Match") == `"etag-v1"` {
 			w.WriteHeader(http.StatusNotModified)
 			return
@@ -473,8 +474,10 @@ func TestCLI_CoverageAuditAndGTFSAuditAgainstMockServers(t *testing.T) {
 		t.Fatalf("MatchedVisits = %d, want 1", covReport.MatchedVisits)
 	}
 
-	// gtfs-audit must never inherit --allow-plain-http for primary or fallback.
-	gtfsPlainOut, gtfsPlainErrOut, gtfsPlainErr := runRootCmd(t,
+	// gtfs-audit must reject plain HTTP URLs up front with a usage error (exit 2)
+	// without issuing any primary download attempts, even when --allow-plain-http is set.
+	var plainOut, plainErrOut bytes.Buffer
+	plainCode := execute(t.Context(), []string{
 		"gtfs-audit",
 		"--allow-any-bind",
 		"--primary-url", gtfsSrv.URL,
@@ -483,20 +486,12 @@ func TestCLI_CoverageAuditAndGTFSAuditAgainstMockServers(t *testing.T) {
 		"--attempt-timeout", "10s",
 		"--allow-plain-http",
 		"--allowed-plain-http-host", allowed,
-	)
-	if gtfsPlainErr != nil {
-		t.Fatalf("gtfs-audit plain HTTP unexpected cmd err: %v (stderr=%q)", gtfsPlainErr, gtfsPlainErrOut)
+	}, &plainOut, &plainErrOut)
+	if plainCode != 2 {
+		t.Fatalf("gtfs-audit plain HTTP exit=%d, want 2 (stdout=%q stderr=%q)", plainCode, plainOut.String(), plainErrOut.String())
 	}
-	var gtfsPlainReport probe.GTFSAuditReport
-	if err := json.Unmarshal([]byte(gtfsPlainOut), &gtfsPlainReport); err != nil {
-		t.Fatalf("gtfs-audit plain HTTP stdout invalid JSON: %v\nstdout=%s", err, gtfsPlainOut)
-	}
-	if len(gtfsPlainReport.Attempts) != 1 || !strings.Contains(gtfsPlainReport.Attempts[0].Error, netbind.ErrPlainHTTPDisallowed.Error()) {
-		t.Fatalf("gtfs-audit primary plain HTTP attempts = %+v, want error containing %q", gtfsPlainReport.Attempts, netbind.ErrPlainHTTPDisallowed.Error())
-	}
-	if gtfsPlainReport.FallbackReachable || !strings.Contains(gtfsPlainReport.FallbackError, netbind.ErrPlainHTTPDisallowed.Error()) {
-		t.Fatalf("gtfs-audit fallback plain HTTP reachable=%v err=%q, want false and %q",
-			gtfsPlainReport.FallbackReachable, gtfsPlainReport.FallbackError, netbind.ErrPlainHTTPDisallowed.Error())
+	if gtfsPlainHits.Load() != 0 {
+		t.Fatalf("gtfs-audit made %d requests on invalid plain HTTP URL, want 0", gtfsPlainHits.Load())
 	}
 
 	gtfsTLSSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -553,8 +548,33 @@ func TestCLI_RailProbeModesAndPerRequestTimeout(t *testing.T) {
 		stop := r.URL.Query().Get("MonitoringRef")
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusOK)
-		body := `{"Siri":{"ServiceDelivery":{"StopMonitoringDelivery":[{"MonitoredStopVisit":[{"MonitoredVehicleJourney":{"LineRef":"R1","OperatorRef":"2","FramedVehicleJourneyRef":{"DataFrameRef":"2026-03-27","DatedVehicleJourneyRef":"TR1"},"MonitoredCall":{"StopPointRef":"` + stop + `","ExpectedArrivalTime":"2026-03-27T08:45:00+03:00"}}}]}]}}}`
-		if _, err := w.Write([]byte(body)); err != nil {
+		payload := map[string]any{
+			"Siri": map[string]any{
+				"ServiceDelivery": map[string]any{
+					"StopMonitoringDelivery": []map[string]any{
+						{
+							"MonitoredStopVisit": []map[string]any{
+								{
+									"MonitoredVehicleJourney": map[string]any{
+										"LineRef":     "R1",
+										"OperatorRef": "2",
+										"FramedVehicleJourneyRef": map[string]any{
+											"DataFrameRef":           "2026-03-27",
+											"DatedVehicleJourneyRef": "TR1",
+										},
+										"MonitoredCall": map[string]any{
+											"StopPointRef":        stop,
+											"ExpectedArrivalTime": "2026-03-27T08:45:00+03:00",
+										},
+									},
+								},
+							},
+						},
+					},
+				},
+			},
+		}
+		if err := json.NewEncoder(w).Encode(payload); err != nil {
 			t.Errorf("write rail json: %v", err)
 		}
 	}))
@@ -618,12 +638,12 @@ func TestCLI_RailProbeModesAndPerRequestTimeout(t *testing.T) {
 		if _, copyErr := buf.ReadFrom(r.Body); copyErr != nil {
 			t.Errorf("read soap body: %v", copyErr)
 		}
-		if strings.Contains(buf.String(), "<RequestorRef>rail-soap-key</RequestorRef>") {
+		if strings.Contains(buf.String(), "<siri:RequestorRef>rail-soap-key</siri:RequestorRef>") {
 			sawRequestorRef.Store(true)
 		}
 		w.Header().Set("Content-Type", "text/xml; charset=utf-8")
 		w.WriteHeader(http.StatusOK)
-		if _, writeErr := w.Write([]byte(`<soapenv:Envelope xmlns:soapenv="http://schemas.xmlsoap.org/soap/envelope/"><soapenv:Body><GetStopMonitoringResponse><Answer><StopMonitoringDelivery><Status>true</Status></StopMonitoringDelivery></Answer></GetStopMonitoringResponse></soapenv:Body></soapenv:Envelope>`)); writeErr != nil {
+		if _, writeErr := w.Write([]byte(`<soapenv:Envelope xmlns:soapenv="http://schemas.xmlsoap.org/soap/envelope/"><soapenv:Body><GetStopMonitoringServiceResponse><Answer><StopMonitoringDelivery><Status>true</Status></StopMonitoringDelivery></Answer></GetStopMonitoringServiceResponse></soapenv:Body></soapenv:Envelope>`)); writeErr != nil {
 			t.Errorf("write soap response: %v", writeErr)
 		}
 	}))
@@ -651,6 +671,98 @@ func TestCLI_RailProbeModesAndPerRequestTimeout(t *testing.T) {
 	if strings.Contains(soapOut, "rail-soap-key") || strings.Contains(soapErrOut, "rail-soap-key") {
 		t.Fatalf("rail-probe soap leaked key")
 	}
+
+	// Verify soap mode accepts --requestor-ref without requiring --key (L1).
+	var sawStandaloneRef atomic.Bool
+	soapRefSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var buf bytes.Buffer
+		if _, copyErr := buf.ReadFrom(r.Body); copyErr != nil {
+			t.Errorf("read soap body: %v", copyErr)
+		}
+		if strings.Contains(buf.String(), "<siri:RequestorRef>standalone-soap-ref</siri:RequestorRef>") {
+			sawStandaloneRef.Store(true)
+		}
+		w.Header().Set("Content-Type", "text/xml; charset=utf-8")
+		w.WriteHeader(http.StatusOK)
+		if _, writeErr := w.Write([]byte(`<soapenv:Envelope xmlns:soapenv="http://schemas.xmlsoap.org/soap/envelope/"><soapenv:Body><GetStopMonitoringServiceResponse><Answer><StopMonitoringDelivery><Status>true</Status></StopMonitoringDelivery></Answer></GetStopMonitoringServiceResponse></soapenv:Body></soapenv:Envelope>`)); writeErr != nil {
+			t.Errorf("write soap response: %v", writeErr)
+		}
+	}))
+	defer soapRefSrv.Close()
+
+	_, soapRefErrOut, soapRefErr := runRootCmd(t,
+		"rail-probe",
+		"--allow-any-bind",
+		"--mode", "soap",
+		"--url", soapRefSrv.URL,
+		"--requestor-ref", "standalone-soap-ref",
+		"--stops-file", stopsFile,
+		"--window", "1800ms",
+		"--passes", "1",
+		"--allow-plain-http",
+		"--allowed-plain-http-host", mustURLHost(t, soapRefSrv.URL),
+	)
+	if soapRefErr != nil {
+		t.Fatalf("rail-probe soap with --requestor-ref only failed: %v (stderr=%q)", soapRefErr, soapRefErrOut)
+	}
+	if !sawStandaloneRef.Load() {
+		t.Fatal("expected standalone --requestor-ref to be sent in SOAP envelope")
+	}
+}
+
+func TestCLI_DetailLevelParamAndJitterSecFlags(t *testing.T) {
+	t.Parallel()
+
+	var sawDetailParam atomic.Bool
+	siriSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("StopMonitoringDetailLevel") == "normal" {
+			sawDetailParam.Store(true)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		if _, err := w.Write([]byte(`{"Siri":{"ServiceDelivery":{"Status":true,"StopMonitoringDelivery":[]}}}`)); err != nil {
+			t.Errorf("write json: %v", err)
+		}
+	}))
+	defer siriSrv.Close()
+
+	_, errOut, err := runRootCmd(t,
+		"wire-audit",
+		"--allow-any-bind",
+		"--json-url", siriSrv.URL,
+		"--key", "k",
+		"--detail-level-param", "StopMonitoringDetailLevel",
+		"--allow-plain-http",
+		"--allowed-plain-http-host", mustURLHost(t, siriSrv.URL),
+	)
+	if err != nil {
+		t.Fatalf("wire-audit with --detail-level-param failed: %v (stderr=%q)", err, errOut)
+	}
+	if !sawDetailParam.Load() {
+		t.Fatal("expected StopMonitoringDetailLevel=normal query param to be sent")
+	}
+
+	zipPath := writeTestGTFSZip(t)
+	outFile := filepath.Join(t.TempDir(), "jitter.json")
+	_, jitterErrOut, jitterErr := runRootCmd(t,
+		"synth-siri",
+		"--gtfs-zip", zipPath,
+		"--time", "2026-03-27T08:30:00+03:00",
+		"--jitter-sec", "15",
+		"--out", outFile,
+	)
+	if jitterErr != nil {
+		t.Fatalf("synth-siri --jitter-sec 15 failed: %v (stderr=%q)", jitterErr, jitterErrOut)
+	}
+
+	_, _, negJitterErr := runRootCmd(t,
+		"synth-siri",
+		"--gtfs-zip", zipPath,
+		"--jitter-sec", "-1",
+		"--out", outFile,
+	)
+	if negJitterErr == nil || !isUsageError(negJitterErr) {
+		t.Fatalf("synth-siri --jitter-sec -1 err = %v, want usage error", negJitterErr)
+	}
 }
 
 func TestCLI_EnvVarFallbacksAndExitCodes(t *testing.T) {
@@ -674,7 +786,7 @@ func TestCLI_EnvVarFallbacksAndExitCodes(t *testing.T) {
 
 	var seenAlertsAuth atomic.Bool
 	emptyFeed, marshalErr := proto.Marshal(&gtfsrt.FeedMessage{
-		Header: &gtfsrt.FeedHeader{GtfsRealtimeVersion: proto.String("2.0")},
+		Header: &gtfsrt.FeedHeader{GtfsRealtimeVersion: new("2.0")},
 	})
 	if marshalErr != nil {
 		t.Fatalf("marshal empty alerts feed: %v", marshalErr)
@@ -848,4 +960,86 @@ func TestCLI_FailClosedBindIP(t *testing.T) {
 	if badEnvCode := execute(t.Context(), []string{"version"}, &stdout, &stderr); badEnvCode != 2 {
 		t.Fatalf("invalid CATCHER_RELAY_ALLOW_ANY_BIND exit=%d, want 2 (stderr=%s)", badEnvCode, stderr.String())
 	}
+}
+
+func TestCLI_StopsFileBOMStrippingAndConfigValidationExitCode2(t *testing.T) {
+	t.Parallel()
+
+	t.Run("loadStopsFile strips UTF-8 BOM from first line", func(t *testing.T) {
+		t.Parallel()
+		stopsPath := filepath.Join(t.TempDir(), "bom_stops.txt")
+		if err := os.WriteFile(stopsPath, []byte("\xef\xbb\xbf3700\n# comment\n680\n"), 0o600); err != nil {
+			t.Fatalf("write BOM stops file: %v", err)
+		}
+		stations, err := loadStopsFile(stopsPath)
+		if err != nil {
+			t.Fatalf("loadStopsFile() error = %v", err)
+		}
+		if len(stations) != 2 || stations[0].StopCode != "3700" || stations[1].StopCode != "680" {
+			t.Fatalf("stations = %+v, want [3700, 680] without BOM", stations)
+		}
+	})
+
+	t.Run("transport and fetcher config validation failures exit with code 2", func(t *testing.T) {
+		t.Parallel()
+		zipPath := writeTestGTFSZip(t)
+		stopsPath := filepath.Join(t.TempDir(), "stops.txt")
+		if err := os.WriteFile(stopsPath, []byte("3700\n"), 0o600); err != nil {
+			t.Fatalf("write stops file: %v", err)
+		}
+
+		cases := []struct {
+			name string
+			args []string
+		}{
+			{
+				name: "wire-audit invalid detail-level-param",
+				args: []string{"wire-audit", "--allow-any-bind", "--json-url", "https://mot.example", "--key", "k", "--detail-level-param", "OperatorRef"},
+			},
+			{
+				name: "wire-audit invalid soap-action CRLF",
+				args: []string{"wire-audit", "--allow-any-bind", "--json-url", "https://mot.example", "--soap-url", "https://mot.example/soap", "--key", "k", "--soap-action", "Bad\r\nHeader"},
+			},
+			{
+				name: "coverage-audit invalid detail-level-param syntax",
+				args: []string{"coverage-audit", "--allow-any-bind", "--json-url", "https://mot.example", "--key", "k", "--gtfs-zip", zipPath, "--detail-level-param", "Bad-Param"},
+			},
+			{
+				name: "rail-probe invalid detail-level-param",
+				args: []string{"rail-probe", "--allow-any-bind", "--mode", "json", "--url", "https://mot.example", "--key", "k", "--stops-file", stopsPath, "--detail-level-param", "DestinationRef"},
+			},
+			{
+				name: "rail-probe soap invalid soap-action",
+				args: []string{"rail-probe", "--allow-any-bind", "--mode", "soap", "--url", "https://mot.example/soap", "--key", "k", "--stops-file", stopsPath, "--soap-action", "Act\nInject"},
+			},
+			{
+				name: "alerts-audit invalid alerts-url scheme",
+				args: []string{"alerts-audit", "--allow-any-bind", "--alerts-url", "ftp://mot.example/alerts"},
+			},
+			{
+				name: "gtfs-audit non-https primary-url",
+				args: []string{"gtfs-audit", "--allow-any-bind", "--primary-url", "http://gtfs.example/feed.zip"},
+			},
+			{
+				name: "gtfs-audit missing host primary-url",
+				args: []string{"gtfs-audit", "--allow-any-bind", "--primary-url", "https:///feed.zip"},
+			},
+			{
+				name: "gtfs-audit empty primary-url",
+				args: []string{"gtfs-audit", "--allow-any-bind", "--primary-url", ""},
+			},
+			{
+				name: "gtfs-audit invalid fallback-url fails up front",
+				args: []string{"gtfs-audit", "--allow-any-bind", "--primary-url", "https://gtfs.example/feed.zip", "--fallback-url", "http://fallback.example/feed.zip"},
+			},
+		}
+
+		for _, tc := range cases {
+			var stdout, stderr bytes.Buffer
+			code := execute(t.Context(), tc.args, &stdout, &stderr)
+			if code != 2 {
+				t.Errorf("%s exit=%d, want 2 (stderr=%s)", tc.name, code, stderr.String())
+			}
+		}
+	})
 }

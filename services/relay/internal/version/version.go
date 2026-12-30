@@ -1,6 +1,7 @@
 // Copyright Contributors to the Catcher project
 // SPDX-License-Identifier: MPL-2.0
 
+// Package version holds build-time version metadata injected via -ldflags.
 package version
 
 import "fmt"

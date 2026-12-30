@@ -87,9 +87,10 @@ func RunAlertsAudit(ctx context.Context, fetcher *alerts.Fetcher, maxFixtures in
 	}
 
 	dailyAlerts := summary.TotalAlerts * assumedDailyAlertTurnover
-	// Estimate conservatively using MissingRouteID (covers both text-only alerts
+	// Estimate conservatively using deduplicated UniqueMissingRouteID (matching
+	// SHA-256 text deduplication in Tech-Stack §2.7.2, covering both text-only
 	// and stop-only alerts missing route selectors).
-	dailyLLMCalls := summary.MissingRouteID * assumedDailyAlertTurnover
+	dailyLLMCalls := summary.UniqueMissingRouteID * assumedDailyAlertTurnover
 	inputTokens := dailyLLMCalls * assumedInputTokensPerAlert
 	outputTokens := dailyLLMCalls * assumedOutputTokensPerAlert
 	dailyTokens := inputTokens + outputTokens
@@ -119,9 +120,11 @@ func (r AlertsAuditReport) FormatMarkdown() string {
 	buf = fmt.Appendf(buf, "| :--- | ---: |\n")
 	buf = fmt.Appendf(buf, "| Content-Encoding | `%s` (gzip=%t) |\n", r.ContentEncoding, r.GzipSupported)
 	buf = fmt.Appendf(buf, "| Wire / Decoded Bytes | %d / %d |\n", r.CompressedBytes, r.UncompressedBytes)
-	buf = fmt.Appendf(buf, "| Total Alerts | %d |\n", r.Summary.TotalAlerts)
-	buf = fmt.Appendf(buf, "| Missing `route_id` | %d (%.1f%%) |\n", r.Summary.MissingRouteID, r.Summary.PctMissingRouteID)
-	buf = fmt.Appendf(buf, "| Missing `stop_id` | %d (%.1f%%) |\n", r.Summary.MissingStopID, r.Summary.PctMissingStopID)
+	buf = fmt.Appendf(buf, "| Total Alerts (Unique) | %d (%d) |\n", r.Summary.TotalAlerts, r.Summary.UniqueAlerts)
+	buf = fmt.Appendf(buf, "| Missing `route_id` (Unique) | %d (%.1f%%) / %d unique |\n",
+		r.Summary.MissingRouteID, r.Summary.PctMissingRouteID, r.Summary.UniqueMissingRouteID)
+	buf = fmt.Appendf(buf, "| Missing `stop_id` (Unique) | %d (%.1f%%) / %d unique |\n",
+		r.Summary.MissingStopID, r.Summary.PctMissingStopID, r.Summary.UniqueMissingStopID)
 	buf = fmt.Appendf(buf, "| Text-Only (missing both) | %d (%.1f%%) |\n", r.Summary.MissingBothRouteAndStop, r.Summary.PctTextOnly)
 	buf = fmt.Appendf(buf, "| Fixtures Exported | %d |\n", r.FixturesExported)
 	buf = fmt.Appendf(buf, "| Estimated Daily Alerts | %d |\n", r.EstimatedDailyAlerts)

@@ -29,7 +29,7 @@ func main() {
 }
 
 func execute(ctx context.Context, args []string, stdout, stderr io.Writer) int {
-	cmd := NewRootCmd()
+	cmd := NewRootCmd() //nolint:contextcheck // Cobra propagates ctx to subcommands via ExecuteContext(ctx).
 	cmd.SetOut(stdout)
 	cmd.SetErr(stderr)
 	cmd.SetArgs(args)

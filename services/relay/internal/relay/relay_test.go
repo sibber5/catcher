@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"net"
 	"net/http"
 	"os"
@@ -42,11 +43,9 @@ func mapLookup(env map[string]string) func(string) (string, bool) {
 	}
 }
 
-func copyEnv(base map[string]string, overrides map[string]string) map[string]string {
+func copyEnv(base, overrides map[string]string) map[string]string {
 	out := make(map[string]string, len(base)+len(overrides))
-	for k, v := range base {
-		out[k] = v
-	}
+	maps.Copy(out, base)
 	for k, v := range overrides {
 		if v == "\x00DELETE" {
 			delete(out, k)
@@ -348,7 +347,7 @@ func TestRunner_SlowHetznerDropsStaleSiriWithoutOverlappingPollsOrLeaks(t *testi
 		sinkBlocking.Store(true)
 
 		transportA := &fakeSiriTransport{
-			fetchAll: func(ctx context.Context) (siri.StreamResponse, error) {
+			fetchAll: func(_ context.Context) (siri.StreamResponse, error) {
 				cur := inFlight.Add(1)
 				defer inFlight.Add(-1)
 				for {
@@ -591,7 +590,7 @@ func TestRunner_AlertsLoopRetriesWithBoundedBackoff(t *testing.T) {
 		}
 
 		fakeS := &fakeSink{
-			push: func(ctx context.Context, p sink.Payload) error {
+			push: func(_ context.Context, p sink.Payload) error {
 				raw, readErr := io.ReadAll(p.Body)
 				if readErr != nil {
 					return readErr
@@ -752,7 +751,7 @@ func TestRunner_GTFSRetryBackoffETagCommitAndFailureIsolation(t *testing.T) {
 				st.Fatalf("gtfs.NewFetcher failed: %v", err)
 			}
 			fakeS := &fakeSink{
-				push: func(ctx context.Context, p sink.Payload) error {
+				push: func(_ context.Context, p sink.Payload) error {
 					_, drainErr := io.Copy(io.Discard, p.Body)
 					if drainErr != nil {
 						return drainErr
@@ -866,7 +865,7 @@ func TestRunner_GTFSRetryBackoffETagCommitAndFailureIsolation(t *testing.T) {
 				st.Fatalf("gtfs.NewFetcher failed: %v", err)
 			}
 			fakeS := &fakeSink{
-				push: func(ctx context.Context, p sink.Payload) error {
+				push: func(_ context.Context, p sink.Payload) error {
 					mu.Lock()
 					pushAttempts++
 					attempt := pushAttempts
@@ -971,7 +970,7 @@ func TestRunner_GTFSRetryBackoffETagCommitAndFailureIsolation(t *testing.T) {
 				st.Fatalf("gtfs.NewFetcher failed: %v", err)
 			}
 			fakeS := &fakeSink{
-				push: func(ctx context.Context, p sink.Payload) error {
+				push: func(_ context.Context, p sink.Payload) error {
 					raw, readErr := io.ReadAll(p.Body)
 					if readErr != nil {
 						return readErr
@@ -1082,7 +1081,7 @@ func TestRunner_GTFSRetryBackoffETagCommitAndFailureIsolation(t *testing.T) {
 				st.Fatalf("gtfs.NewFetcher failed: %v", err)
 			}
 			fakeS := &fakeSink{
-				push: func(ctx context.Context, p sink.Payload) error {
+				push: func(_ context.Context, p sink.Payload) error {
 					if _, drainErr := io.Copy(io.Discard, p.Body); drainErr != nil {
 						return drainErr
 					}
@@ -1507,7 +1506,7 @@ func TestRunner_RailPollerEnforcesStaggeredRateLimit(t *testing.T) {
 			fetchAll: func(context.Context) (siri.StreamResponse, error) {
 				return siri.StreamResponse{}, errors.New("not tested")
 			},
-			fetchStop: func(ctx context.Context, stopCode string) (siri.StreamResponse, error) {
+			fetchStop: func(_ context.Context, stopCode string) (siri.StreamResponse, error) {
 				mu.Lock()
 				reqTimes = append(reqTimes, time.Since(start))
 				reqCodes = append(reqCodes, stopCode)
@@ -1521,7 +1520,7 @@ func TestRunner_RailPollerEnforcesStaggeredRateLimit(t *testing.T) {
 			},
 		}
 		fakeS := &fakeSink{
-			push: func(ctx context.Context, p sink.Payload) error {
+			push: func(_ context.Context, p sink.Payload) error {
 				raw, readErr := io.ReadAll(p.Body)
 				if readErr != nil {
 					return readErr

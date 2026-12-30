@@ -6,9 +6,7 @@
 package probe
 
 import (
-	"bytes"
 	"context"
-	"encoding/json"
 	"encoding/xml"
 	"errors"
 	"fmt"
@@ -32,8 +30,8 @@ const (
 
 // WireAuditOptions configures RunWireAudit.
 type WireAuditOptions struct {
-	JSONTransport        siri.SiriTransport
-	SOAPTransport        siri.SiriTransport
+	JSONTransport        siri.Transport
+	SOAPTransport        siri.Transport
 	HTTPSProbeURL        string
 	ProbeClient          *http.Client
 	MaxDecompressedBytes int64
@@ -81,6 +79,7 @@ type WireAuditReport struct {
 	DropOldestVerified          bool          `json:"drop_oldest_verified"`
 	DropOldestReplaced          bool          `json:"drop_oldest_replaced"`
 	DropOldestStaleRejected     bool          `json:"drop_oldest_stale_rejected"`
+	Warnings                    []string      `json:"warnings,omitempty"`
 }
 
 // RunWireAudit probes the primary JSON GET endpoint, optional SOAP fallback
@@ -123,11 +122,14 @@ func RunWireAudit(ctx context.Context, opts WireAuditOptions) (WireAuditReport, 
 	return report, nil
 }
 
-func auditJSONProbe(ctx context.Context, transport siri.SiriTransport, maxBytes int64, report *WireAuditReport) {
+func auditJSONProbe(ctx context.Context, transport siri.Transport, maxBytes int64, report *WireAuditReport) {
 	start := time.Now()
 	resp, err := transport.FetchAllActiveTrips(ctx)
 	if err != nil {
 		report.JSONLatencyMs = elapsedMs(start)
+		if statusErr, ok := errors.AsType[*siri.HTTPStatusError](err); ok {
+			report.JSONStatusCode = statusErr.StatusCode
+		}
 		report.JSONError = netbind.SafeError(err)
 		return
 	}
@@ -170,13 +172,20 @@ func auditJSONProbe(ctx context.Context, transport siri.SiriTransport, maxBytes 
 	report.JSONGetOK = true
 	report.TotalVisits = totalVisits
 	report.FieldPresence = presence
+	if totalVisits == 0 {
+		report.Warnings = append(report.Warnings,
+			"JSON GET returned HTTP 200 with 0 MonitoredStopVisit records (possible Shabbat or overnight off-hours snapshot)")
+	}
 }
 
-func auditSOAPProbe(ctx context.Context, transport siri.SiriTransport, maxBytes int64, report *WireAuditReport) {
+func auditSOAPProbe(ctx context.Context, transport siri.Transport, maxBytes int64, report *WireAuditReport) {
 	start := time.Now()
 	resp, err := transport.FetchAllActiveTrips(ctx)
 	if err != nil {
 		report.SOAPLatencyMs = elapsedMs(start)
+		if statusErr, ok := errors.AsType[*siri.HTTPStatusError](err); ok {
+			report.SOAPStatusCode = statusErr.StatusCode
+		}
 		report.SOAPError = netbind.SafeError(err)
 		return
 	}
@@ -240,8 +249,9 @@ func auditHTTPSProbe(ctx context.Context, client *http.Client, rawURL string, re
 
 	_, drainErr := io.Copy(io.Discard, io.LimitReader(resp.Body, maxProbeErrorBodyDrain))
 	report.HTTPSProbeStatusCode = resp.StatusCode
-	report.HTTPSProbeOK = resp.StatusCode >= http.StatusOK && resp.StatusCode < http.StatusMultipleChoices
-	if !report.HTTPSProbeOK {
+	statusOK := resp.StatusCode >= http.StatusOK && resp.StatusCode < http.StatusMultipleChoices
+	report.HTTPSProbeOK = statusOK && drainErr == nil
+	if !statusOK {
 		report.HTTPSProbeError = fmt.Sprintf("unexpected HTTP status %d", resp.StatusCode)
 	} else if drainErr != nil {
 		report.HTTPSProbeError = netbind.SafeError(drainErr)
@@ -263,77 +273,45 @@ func verifyDropOldestGuard() (replaced, staleRejected bool) {
 	return replaced, staleRejected
 }
 
-type wireJSONDocument struct {
-	Siri struct {
-		ServiceDelivery struct {
-			StopMonitoringDelivery []struct {
-				MonitoredStopVisit []struct {
-					MonitoredVehicleJourney wireJSONJourney `json:"MonitoredVehicleJourney"`
-				} `json:"MonitoredStopVisit"`
-			} `json:"StopMonitoringDelivery"`
-		} `json:"ServiceDelivery"`
-	} `json:"Siri"`
-}
-
-type wireJSONJourney struct {
-	VehicleRef               string `json:"VehicleRef"`
-	OriginAimedDepartureTime string `json:"OriginAimedDepartureTime"`
-	FramedVehicleJourneyRef  struct {
-		DataFrameRef           string `json:"DataFrameRef"`
-		DatedVehicleJourneyRef string `json:"DatedVehicleJourneyRef"`
-	} `json:"FramedVehicleJourneyRef"`
-	VehicleLocation *struct {
-		Latitude  json.RawMessage `json:"Latitude"`
-		Longitude json.RawMessage `json:"Longitude"`
-	} `json:"VehicleLocation"`
-	Bearing       json.RawMessage `json:"Bearing"`
-	Velocity      json.RawMessage `json:"Velocity"`
-	MonitoredCall struct {
-		ExpectedArrivalTime string `json:"ExpectedArrivalTime"`
-	} `json:"MonitoredCall"`
-}
-
 func parseJSONVisitsWithPresence(r io.Reader) (int, FieldPresence, error) {
-	var doc wireJSONDocument
-	if err := json.NewDecoder(r).Decode(&doc); err != nil {
+	visits, err := siri.ParseJSONVisits(r)
+	if err != nil {
 		return 0, FieldPresence{}, fmt.Errorf("probe: decode SIRI JSON: %w", err)
 	}
 
-	var total, withLoc, withBearing, withVelocity, withDataFrame, withJourneyRef, withOriginDep, withVehicleRef, withETA int
-	for _, delivery := range doc.Siri.ServiceDelivery.StopMonitoringDelivery {
-		for _, item := range delivery.MonitoredStopVisit {
-			mvj := item.MonitoredVehicleJourney
-			total++
-			if mvj.VehicleLocation != nil && jsonRawPresent(mvj.VehicleLocation.Latitude) && jsonRawPresent(mvj.VehicleLocation.Longitude) {
-				withLoc++
-			}
-			if jsonRawPresent(mvj.Bearing) {
-				withBearing++
-			}
-			if jsonRawPresent(mvj.Velocity) {
-				withVelocity++
-			}
-			if strings.TrimSpace(mvj.FramedVehicleJourneyRef.DataFrameRef) != "" {
-				withDataFrame++
-			}
-			if strings.TrimSpace(mvj.FramedVehicleJourneyRef.DatedVehicleJourneyRef) != "" {
-				withJourneyRef++
-			}
-			if strings.TrimSpace(mvj.OriginAimedDepartureTime) != "" {
-				withOriginDep++
-			}
-			if strings.TrimSpace(mvj.VehicleRef) != "" {
-				withVehicleRef++
-			}
-			if strings.TrimSpace(mvj.MonitoredCall.ExpectedArrivalTime) != "" {
-				withETA++
-			}
-		}
-	}
-
+	total := len(visits)
 	if total == 0 {
 		return 0, FieldPresence{}, nil
 	}
+
+	var withLoc, withBearing, withVelocity, withDataFrame, withJourneyRef, withOriginDep, withVehicleRef, withETA int
+	for _, v := range visits {
+		if v.HasLocation {
+			withLoc++
+		}
+		if v.HasBearing {
+			withBearing++
+		}
+		if v.HasVelocity {
+			withVelocity++
+		}
+		if strings.TrimSpace(v.DataFrameRef) != "" {
+			withDataFrame++
+		}
+		if strings.TrimSpace(v.DatedVehicleJourneyRef) != "" {
+			withJourneyRef++
+		}
+		if strings.TrimSpace(v.OriginAimedDepartureTime) != "" {
+			withOriginDep++
+		}
+		if strings.TrimSpace(v.VehicleRef) != "" {
+			withVehicleRef++
+		}
+		if strings.TrimSpace(v.ExpectedArrivalTime) != "" {
+			withETA++
+		}
+	}
+
 	return total, FieldPresence{
 		VehicleLocationPct:          pct(withLoc, total),
 		BearingPct:                  pct(withBearing, total),
@@ -344,21 +322,6 @@ func parseJSONVisitsWithPresence(r io.Reader) (int, FieldPresence, error) {
 		VehicleRefPct:               pct(withVehicleRef, total),
 		ExpectedArrivalTimePct:      pct(withETA, total),
 	}, nil
-}
-
-func jsonRawPresent(raw json.RawMessage) bool {
-	trimmed := bytes.TrimSpace(raw)
-	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
-		return false
-	}
-	if trimmed[0] == '"' {
-		var s string
-		if err := json.Unmarshal(trimmed, &s); err != nil {
-			return false
-		}
-		return strings.TrimSpace(s) != ""
-	}
-	return true
 }
 
 func inspectSOAPAllActiveTrips(r io.Reader) (supported bool, errMsg string) {
@@ -373,9 +336,12 @@ func inspectSOAPAllActiveTrips(r io.Reader) (supported bool, errMsg string) {
 		inErrorCondition bool
 		inErrorText      bool
 		inStatus         bool
+		inVisitDepth     int
+		sawResponseElem  bool
 		faultMsg         strings.Builder
 		reasonMsg        strings.Builder
-		errorCondMsg     strings.Builder
+		errorTextBuf     strings.Builder
+		errorCondChunks  []string
 		statusBuf        strings.Builder
 		hasErrorCond     bool
 		statusFalse      bool
@@ -397,6 +363,8 @@ func inspectSOAPAllActiveTrips(r io.Reader) (supported bool, errMsg string) {
 			case "Fault":
 				inFault = true
 				hasFault = true
+			case "GetStopMonitoringServiceResponse", "GetStopMonitoringResponse":
+				sawResponseElem = true
 			case "faultstring":
 				if inFault {
 					inFaultString = true
@@ -415,12 +383,16 @@ func inspectSOAPAllActiveTrips(r io.Reader) (supported bool, errMsg string) {
 			case "Description", "ErrorText":
 				if inErrorCondition {
 					inErrorText = true
+					errorTextBuf.Reset()
 				}
 			case "Status":
-				inStatus = true
-				statusBuf.Reset()
+				if inVisitDepth == 0 {
+					inStatus = true
+					statusBuf.Reset()
+				}
 			case "MonitoredStopVisit":
 				visitCount++
+				inVisitDepth++
 			}
 		case xml.EndElement:
 			switch t.Name.Local {
@@ -440,14 +412,31 @@ func inspectSOAPAllActiveTrips(r io.Reader) (supported bool, errMsg string) {
 				}
 				inReasonText = false
 			case "ErrorCondition":
+				if inErrorText {
+					if chunk := strings.TrimSpace(errorTextBuf.String()); chunk != "" {
+						errorCondChunks = append(errorCondChunks, chunk)
+					}
+					inErrorText = false
+				}
 				inErrorCondition = false
 			case "Description", "ErrorText":
-				inErrorText = false
-			case "Status":
-				if strings.EqualFold(strings.TrimSpace(statusBuf.String()), "false") {
-					statusFalse = true
+				if inErrorText {
+					if chunk := strings.TrimSpace(errorTextBuf.String()); chunk != "" {
+						errorCondChunks = append(errorCondChunks, chunk)
+					}
+					inErrorText = false
 				}
-				inStatus = false
+			case "Status":
+				if inStatus {
+					if strings.EqualFold(strings.TrimSpace(statusBuf.String()), "false") {
+						statusFalse = true
+					}
+					inStatus = false
+				}
+			case "MonitoredStopVisit":
+				if inVisitDepth > 0 {
+					inVisitDepth--
+				}
 			}
 		case xml.CharData:
 			if inFaultString {
@@ -457,7 +446,7 @@ func inspectSOAPAllActiveTrips(r io.Reader) (supported bool, errMsg string) {
 				reasonMsg.Write(t)
 			}
 			if inErrorText {
-				errorCondMsg.Write(t)
+				errorTextBuf.Write(t)
 			}
 			if inStatus {
 				statusBuf.Write(t)
@@ -475,7 +464,7 @@ func inspectSOAPAllActiveTrips(r io.Reader) (supported bool, errMsg string) {
 		return false, "SOAP Fault returned"
 	}
 	if hasErrorCond {
-		msg := truncateSafe(strings.TrimSpace(errorCondMsg.String()), 256)
+		msg := truncateSafe(strings.Join(errorCondChunks, ": "), 256)
 		if msg == "" {
 			msg = "SOAP ErrorCondition returned"
 		}
@@ -483,6 +472,9 @@ func inspectSOAPAllActiveTrips(r io.Reader) (supported bool, errMsg string) {
 	}
 	if statusFalse {
 		return false, "StopMonitoringDelivery Status=false"
+	}
+	if !sawResponseElem {
+		return false, "SOAP response body missing GetStopMonitoringServiceResponse or GetStopMonitoringResponse"
 	}
 	if visitCount == 0 {
 		return false, "SOAP response contained 0 MonitoredStopVisit records"
@@ -520,6 +512,12 @@ func (r WireAuditReport) FormatMarkdown() string {
 	buf = fmt.Appendf(buf, "| `OriginAimedDepartureTime` | %.1f%% |\n", r.FieldPresence.OriginAimedDepartureTimePct)
 	buf = fmt.Appendf(buf, "| `VehicleRef` | %.1f%% |\n", r.FieldPresence.VehicleRefPct)
 	buf = fmt.Appendf(buf, "| `ExpectedArrivalTime` | %.1f%% |\n", r.FieldPresence.ExpectedArrivalTimePct)
+	if len(r.Warnings) > 0 {
+		buf = fmt.Appendf(buf, "\n### Warnings\n\n")
+		for _, w := range r.Warnings {
+			buf = fmt.Appendf(buf, "- %s\n", w)
+		}
+	}
 	return string(buf)
 }
 
@@ -576,7 +574,7 @@ func closeIgnore(c io.Closer) {
 func ignoreCloseErr(_ error) {}
 
 func truncateSafe(s string, maxLen int) string {
-	redacted := netbind.SafeError(errors.New(s))
+	redacted := strings.Join(strings.Fields(netbind.SafeError(errors.New(s))), " ")
 	if maxLen <= 0 {
 		return ""
 	}

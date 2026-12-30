@@ -14,9 +14,10 @@ import (
 
 func newCoverageAuditCmd(rootOpts *rootOptions) *cobra.Command {
 	var (
-		jsonURL string
-		apiKey  string
-		gtfsZip string
+		jsonURL          string
+		apiKey           string
+		detailLevelParam string
+		gtfsZip          string
 	)
 
 	cmd := &cobra.Command{
@@ -43,12 +44,17 @@ func newCoverageAuditCmd(rootOpts *rootOptions) *cobra.Command {
 			}
 			defer client.CloseIdleConnections()
 
-			transport, err := siri.NewJSONGetTransport(client, jsonURL, apiKey)
+			transport, err := siri.NewJSONGetTransportWithConfig(siri.JSONGetConfig{
+				Client:           client,
+				BaseURL:          jsonURL,
+				APIKey:           apiKey,
+				DetailLevelParam: detailLevelParam,
+			})
 			if err != nil {
-				return scrubError(err, apiKey)
+				return newUsageError(scrubError(err, apiKey))
 			}
 
-			report, err := probe.RunCoverageAudit(commandContext(cmd), transport, gtfsZip)
+			report, err := probe.RunCoverageAudit(cmd.Context(), transport, gtfsZip)
 			if err != nil {
 				return scrubError(err, apiKey)
 			}
@@ -60,6 +66,7 @@ func newCoverageAuditCmd(rootOpts *rootOptions) *cobra.Command {
 	flags := cmd.Flags()
 	flags.StringVar(&jsonURL, "json-url", "", "MOT SIRI-SM JSON GET base URL (env: CATCHER_RELAY_SIRI_URL)")
 	flags.StringVar(&apiKey, "key", "", "MOT SIRI API key (env: CATCHER_RELAY_SIRI_KEY)")
+	flags.StringVar(&detailLevelParam, "detail-level-param", siri.DefaultDetailLevelParam, "SIRI JSON GET detail-level query parameter name (e.g. StopVisitDetailLevel or StopMonitoringDetailLevel)")
 	flags.StringVar(&gtfsZip, "gtfs-zip", "", "path to static MOT GTFS zip archive")
 	if err := cmd.MarkFlagRequired("gtfs-zip"); err != nil {
 		panic(err)

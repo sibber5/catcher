@@ -151,8 +151,7 @@ func TestSafeError_RedactsQueryCredentialsOnTransportFailure(t *testing.T) {
 			t.Fatal("expected dial refusal error, got nil")
 		}
 
-		var urlErr *url.Error
-		if !errors.As(doErr, &urlErr) {
+		if _, ok := errors.AsType[*url.Error](doErr); !ok {
 			t.Fatalf("expected *url.Error, got %T: %v", doErr, doErr)
 		}
 
@@ -186,13 +185,13 @@ func TestSafeError_RedactsQueryCredentialsOnTransportFailure(t *testing.T) {
 				wantNot: []string{"MY_REF_99", "SECRET_KEY", "=All"},
 				want:    []string{"/2.8/json", "RequestorRef=REDACTED", "Key=REDACTED", "MonitoringRef=REDACTED"},
 			},
-			{
+			{ //nolint:gosec // G101: synthetic test URL verifying userinfo redaction.
 				name:    "userinfo stripped",
 				raw:     "https://alice:hunter2@feeds.example/data?token=tok123",
 				wantNot: []string{"alice", "hunter2", "tok123"},
 				want:    []string{"https://feeds.example/data", "token=REDACTED"},
 			},
-			{
+			{ //nolint:gosec // G101: synthetic test URL verifying fallback credential redaction.
 				name:    "unparseable URL falls back to stripping query",
 				raw:     "http://user:pw@example.com/path\x7f?Key=BAD_SECRET",
 				wantNot: []string{"BAD_SECRET", "user", "pw"},
@@ -403,7 +402,7 @@ func TestUpstreamTransport_BlocksPlainHTTPAndCrossHostRedirect(t *testing.T) {
 		srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 			w.WriteHeader(http.StatusOK)
 		}))
-		srv.TLS = &tls.Config{
+		srv.TLS = &tls.Config{ //nolint:gosec // G402: intentional TLS 1.2-only test server verifying upstream TLS 1.2 compatibility.
 			MinVersion: tls.VersionTLS12,
 			MaxVersion: tls.VersionTLS12,
 		}
@@ -688,7 +687,7 @@ func TestDownstreamClient_RejectsNonTLSAndInsecureRedirect(t *testing.T) {
 		srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 			w.WriteHeader(http.StatusOK)
 		}))
-		srv.TLS = &tls.Config{
+		srv.TLS = &tls.Config{ //nolint:gosec // G402: intentional TLS 1.2-only test server verifying downstream TLS 1.3 enforcement.
 			MinVersion: tls.VersionTLS12,
 			MaxVersion: tls.VersionTLS12,
 		}

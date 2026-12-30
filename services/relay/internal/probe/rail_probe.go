@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"net/http"
 	"slices"
 	"strings"
 	"time"
@@ -38,13 +39,15 @@ type RailProbeOptions struct {
 }
 
 // DisappearanceLagStats summarizes (disappearedPassTime - lastExpectedArrivalTime)
-// across consecutive rail polling passes.
+// across consecutive rail polling passes. Pre-arrival disappearances (lag < 0,
+// such as early cancellations) are tracked separately in EarlyDisappearances.
 type DisappearanceLagStats struct {
-	Samples       int     `json:"samples"`
-	PassWindowSec float64 `json:"pass_window_sec"`
-	MinSec        float64 `json:"min_sec"`
-	MedianSec     float64 `json:"median_sec"`
-	P90Sec        float64 `json:"p90_sec"`
+	Samples             int     `json:"samples"`
+	EarlyDisappearances int     `json:"early_disappearances"`
+	PassWindowSec       float64 `json:"pass_window_sec"`
+	MinSec              float64 `json:"min_sec"`
+	MedianSec           float64 `json:"median_sec"`
+	P90Sec              float64 `json:"p90_sec"`
 }
 
 // RailProbeReport summarizes staggered Israel Railways StopMonitoring polling
@@ -87,7 +90,7 @@ type railVisitState struct {
 // for opts.Passes (default 3), enforcing a hard <=1.2 req/s rate cap, measuring
 // ExpectedArrivalTime coverage, multi-pass disappearance lag statistics, and
 // projecting monthly egress against the <2 GB/mo budget.
-func RunRailProbe(ctx context.Context, transport siri.SiriTransport, stations []gtfs.RailStation, opts RailProbeOptions) (RailProbeReport, error) {
+func RunRailProbe(ctx context.Context, transport siri.Transport, stations []gtfs.RailStation, opts RailProbeOptions) (RailProbeReport, error) {
 	if ctx == nil {
 		return RailProbeReport{}, errors.New("probe: context must not be nil")
 	}
@@ -154,6 +157,8 @@ func RunRailProbe(ctx context.Context, transport siri.SiriTransport, stations []
 
 	prevByStop := make(map[string]map[railVisitKey]railVisitState, len(stopCodes))
 	var lags []float64
+	var earlyDisappearances int
+	var successCompressedBytes int64
 
 	nextSlot := time.Now()
 	var prevReqStart time.Time
@@ -197,10 +202,10 @@ func RunRailProbe(ctx context.Context, transport siri.SiriTransport, stations []
 				// cannot skew disappearance lag across multiple pass windows.
 				delete(prevByStop, stopCode)
 				report.ErrorCount++
-				safeMsg := netbind.SafeError(reqErr)
-				if strings.Contains(safeMsg, "429") {
+				if statusErr, ok := errors.AsType[*siri.HTTPStatusError](reqErr); ok && statusErr.StatusCode == http.StatusTooManyRequests {
 					report.RateLimitCount++
 				}
+				safeMsg := netbind.SafeError(reqErr)
 				if len(report.Errors) < maxRecordedErrors {
 					report.Errors = append(report.Errors, fmt.Sprintf("pass=%d stop=%s: %s", pass, stopCode, safeMsg))
 				}
@@ -208,10 +213,15 @@ func RunRailProbe(ctx context.Context, transport siri.SiriTransport, stations []
 			}
 
 			report.SuccessCount++
+			successCompressedBytes += compBytes
 			curr := make(map[railVisitKey]railVisitState, len(visits))
 			for _, v := range visits {
 				report.TotalVisits++
 				etaRaw := strings.TrimSpace(v.ExpectedArrivalTime)
+				if etaRaw == "" {
+					// Origin rail terminals emit ExpectedDepartureTime instead of ExpectedArrivalTime.
+					etaRaw = strings.TrimSpace(v.ExpectedDepartureTime)
+				}
 				var etaTime time.Time
 				hasETA := false
 				if etaRaw != "" {
@@ -240,7 +250,12 @@ func RunRailProbe(ctx context.Context, transport siri.SiriTransport, stations []
 					}
 					report.ObservedVisitTransitions++
 					if prevState.hasETA {
-						lags = append(lags, fetchedAt.Sub(prevState.expectedArrival).Seconds())
+						lagSec := fetchedAt.Sub(prevState.expectedArrival).Seconds()
+						if lagSec < 0 {
+							earlyDisappearances++
+						} else {
+							lags = append(lags, lagSec)
+						}
 					}
 				}
 			}
@@ -249,17 +264,17 @@ func RunRailProbe(ctx context.Context, transport siri.SiriTransport, stations []
 	}
 
 	report.ExpectedArrivalCoveragePct = pct(report.VisitsWithExpectedArrival, report.TotalVisits)
-	report.DisappearanceLagStats = computeLagStats(lags, opts.Window.Seconds())
+	report.DisappearanceLagStats = computeLagStats(lags, earlyDisappearances, opts.Window.Seconds())
 
 	if report.SuccessCount > 0 {
-		report.AvgBytesPerRequest = float64(report.TotalCompressedBytes) / float64(report.SuccessCount)
+		report.AvgBytesPerRequest = float64(successCompressedBytes) / float64(report.SuccessCount)
 		report.ProjectedMonthlyEgressGB = (report.AvgBytesPerRequest * rate * secondsPerMonth) / bytesPerDecimalGB
 	}
 	report.WithinEgressBudget = report.SuccessCount > 0 && report.ProjectedMonthlyEgressGB < MonthlyRailEgressBudgetGB
 	return report, nil
 }
 
-func fetchRailStation(ctx context.Context, transport siri.SiriTransport, stopCode string, maxBytes int64) ([]siri.Visit, int64, int64, time.Time, error) {
+func fetchRailStation(ctx context.Context, transport siri.Transport, stopCode string, maxBytes int64) ([]siri.Visit, int64, int64, time.Time, error) {
 	resp, err := transport.FetchStopMonitoring(ctx, stopCode)
 	if err != nil {
 		return nil, 0, 0, time.Time{}, err
@@ -293,10 +308,11 @@ func fetchRailStation(ctx context.Context, transport siri.SiriTransport, stopCod
 
 // computeLagStats uses linear interpolation for percentile computation (sorted
 // values indexed at p*(n-1)).
-func computeLagStats(lags []float64, passWindowSec float64) DisappearanceLagStats {
+func computeLagStats(lags []float64, earlyDisappearances int, passWindowSec float64) DisappearanceLagStats {
 	stats := DisappearanceLagStats{
-		Samples:       len(lags),
-		PassWindowSec: passWindowSec,
+		Samples:             len(lags),
+		EarlyDisappearances: earlyDisappearances,
+		PassWindowSec:       passWindowSec,
 	}
 	if len(lags) == 0 {
 		return stats
@@ -342,7 +358,8 @@ func (r RailProbeReport) FormatMarkdown() string {
 	buf = fmt.Appendf(buf, "| `ExpectedArrivalTime` Coverage | %.1f%% (%d/%d) |\n",
 		r.ExpectedArrivalCoveragePct, r.VisitsWithExpectedArrival, r.TotalVisits)
 	buf = fmt.Appendf(buf, "| Observed Visit Transitions | %d |\n", r.ObservedVisitTransitions)
-	buf = fmt.Appendf(buf, "| Disappearance Lag Samples | %d |\n", r.DisappearanceLagStats.Samples)
+	buf = fmt.Appendf(buf, "| Disappearance Lag Samples (early) | %d (%d) |\n",
+		r.DisappearanceLagStats.Samples, r.DisappearanceLagStats.EarlyDisappearances)
 	buf = fmt.Appendf(buf, "| Disappearance Lag min / median / p90 (s) | %.1f / %.1f / %.1f |\n",
 		r.DisappearanceLagStats.MinSec, r.DisappearanceLagStats.MedianSec, r.DisappearanceLagStats.P90Sec)
 	buf = fmt.Appendf(buf, "| Avg Compressed Bytes / Req | %.1f |\n", r.AvgBytesPerRequest)

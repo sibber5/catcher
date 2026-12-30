@@ -317,8 +317,7 @@ func TestFetcher_BothFailAndRedactsSecretQueryParams(t *testing.T) {
 	if err == nil {
 		t.Fatal("expected error when both primary and fallback return HTTP errors")
 	}
-	var statusErr *gtfs.HTTPStatusError
-	if !errors.As(err, &statusErr) {
+	if _, ok := errors.AsType[*gtfs.HTTPStatusError](err); !ok {
 		t.Fatalf("expected *gtfs.HTTPStatusError in error chain, got %T: %v", err, err)
 	}
 

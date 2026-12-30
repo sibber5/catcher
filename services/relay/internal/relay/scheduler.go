@@ -48,7 +48,7 @@ var gtfsRetrySchedule = [...]time.Duration{
 
 // Dependencies provides externally constructed clients and transports to Runner.
 type Dependencies struct {
-	SiriTransport  siri.SiriTransport
+	SiriTransport  siri.Transport
 	AlertsFetcher  *alerts.Fetcher
 	GTFSFetcher    *gtfs.Fetcher
 	Sink           sink.Sink
@@ -184,8 +184,10 @@ func (r *Runner) Run(ctx context.Context) error {
 
 	var healthzLn net.Listener
 	if r.cfg.HealthzAddr != "" {
-		if ctx.Err() != nil {
+		select {
+		case <-ctx.Done():
 			return nil
+		default:
 		}
 		var lc net.ListenConfig
 		ln, err := lc.Listen(ctx, "tcp", r.cfg.HealthzAddr)
@@ -199,32 +201,24 @@ func (r *Runner) Run(ctx context.Context) error {
 	}
 
 	var wg sync.WaitGroup
-	start := func(fn func()) {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			fn()
-		}()
-	}
-
 	if r.cfg.SiriURL != "" {
-		start(func() { r.runSiriFetcher(ctx) })
-		start(func() { r.runSiriPusher(ctx) })
+		wg.Go(func() { r.runSiriFetcher(ctx) })
+		wg.Go(func() { r.runSiriPusher(ctx) })
 	}
 	if r.cfg.EnableRailPoll {
-		start(func() { r.runRailPoller(ctx) })
+		wg.Go(func() { r.runRailPoller(ctx) })
 	}
 	if r.cfg.AlertsURL != "" {
-		start(func() { r.runAlertsLoop(ctx) })
+		wg.Go(func() { r.runAlertsLoop(ctx) })
 	}
 	if r.cfg.GTFSPrimaryURL != "" {
-		start(func() { r.runGTFSLoop(ctx) })
+		wg.Go(func() { r.runGTFSLoop(ctx) })
 	}
 	if healthzLn != nil {
-		start(func() { r.serveHealthz(ctx, healthzLn) })
+		wg.Go(func() { r.serveHealthz(ctx, healthzLn) })
 	}
 	if r.cfg.WatchdogHeartbeatURL != "" || r.cfg.SiriURL != "" || r.cfg.AlertsURL != "" || r.cfg.GTFSPrimaryURL != "" {
-		start(func() { r.runWatchdogLoop(ctx) })
+		wg.Go(func() { r.runWatchdogLoop(ctx) })
 	}
 
 	<-ctx.Done()

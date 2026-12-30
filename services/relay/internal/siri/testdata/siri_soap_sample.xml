@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <S:Envelope xmlns:S="http://schemas.xmlsoap.org/soap/envelope/">
   <S:Body>
-    <ns2:GetStopMonitoringResponse xmlns:ns2="http://new.webservice.namespace" xmlns="http://www.siri.org.uk/siri">
+    <ns2:GetStopMonitoringServiceResponse xmlns:ns2="http://new.webservice.namespace" xmlns="http://www.siri.org.uk/siri">
       <Answer>
         <ResponseTimestamp>2026-12-28T20:10:00+02:00</ResponseTimestamp>
         <StopMonitoringDelivery version="2.8">
@@ -51,6 +51,6 @@
           </MonitoredStopVisit>
         </StopMonitoringDelivery>
       </Answer>
-    </ns2:GetStopMonitoringResponse>
+    </ns2:GetStopMonitoringServiceResponse>
   </S:Body>
 </S:Envelope>

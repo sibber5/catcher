@@ -555,34 +555,34 @@ func TestRunAlertsAudit_ReturnsSummaryAndFixtures(t *testing.T) {
 
 	feed := &gtfsrt.FeedMessage{
 		Header: &gtfsrt.FeedHeader{
-			GtfsRealtimeVersion: proto.String("2.0"),
+			GtfsRealtimeVersion: new("2.0"),
 			Timestamp:           proto.Uint64(1774596600),
 		},
 		Entity: []*gtfsrt.FeedEntity{
 			{
-				Id: proto.String("alert-1"),
+				Id: new("alert-1"),
 				Alert: &gtfsrt.Alert{
 					HeaderText: &gtfsrt.TranslatedString{
 						Translation: []*gtfsrt.TranslatedString_Translation{
-							{Text: proto.String("עיכוב בקו 480 לפרטים 050-1234567"), Language: proto.String("he")},
+							{Text: new("עיכוב בקו 480 לפרטים 050-1234567"), Language: new("he")},
 						},
 					},
 					DescriptionText: &gtfsrt.TranslatedString{
 						Translation: []*gtfsrt.TranslatedString_Translation{
-							{Text: proto.String("עבודות תשתית בירושלים"), Language: proto.String("he")},
+							{Text: new("עבודות תשתית בירושלים"), Language: new("he")},
 						},
 					},
 				},
 			},
 			{
-				Id: proto.String("alert-2"),
+				Id: new("alert-2"),
 				Alert: &gtfsrt.Alert{
 					InformedEntity: []*gtfsrt.EntitySelector{
-						{RouteId: proto.String("R-1"), StopId: proto.String("S-1")},
+						{RouteId: new("R-1"), StopId: new("S-1")},
 					},
 					HeaderText: &gtfsrt.TranslatedString{
 						Translation: []*gtfsrt.TranslatedString_Translation{
-							{Text: proto.String("Service delay"), Language: proto.String("en")},
+							{Text: new("Service delay"), Language: new("en")},
 						},
 					},
 				},
@@ -1227,5 +1227,862 @@ func TestTruncateSafe_PreservesUTF8Boundaries(t *testing.T) {
 	const wantPrefix = "תקל" // 3 * 2 bytes = 6 bytes; 4th rune starts at byte 6 and ends at byte 8.
 	if got != wantPrefix {
 		t.Fatalf("truncateSafe(%q, 7) = %q, want %q", hebrew, got, wantPrefix)
+	}
+
+	const multiLine = "Fault line 1\r\n\tline   2\nline 3"
+	gotSingle := truncateSafe(multiLine, 256)
+	if gotSingle != "Fault line 1 line 2 line 3" {
+		t.Fatalf("truncateSafe(multiLine) = %q, want single-line collapsed text", gotSingle)
+	}
+}
+
+func TestRunWireAudit_JSONErrorConditionNullIslandAndEmptyWarning(t *testing.T) {
+	t.Parallel()
+
+	t.Run("JSON ErrorCondition fails JSONGetOK", func(t *testing.T) {
+		t.Parallel()
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			if _, err := w.Write([]byte(`{"Siri":{"ServiceDelivery":{"StopMonitoringDelivery":{"Status":false,"ErrorCondition":{"Description":"Invalid Key"}}}}}`)); err != nil {
+				t.Errorf("write error json: %v", err)
+			}
+		}))
+		defer srv.Close()
+
+		tr, err := siri.NewJSONGetTransport(newTestUpstreamClient(t, srv.URL), srv.URL, "k")
+		if err != nil {
+			t.Fatalf("NewJSONGetTransport: %v", err)
+		}
+		report, err := RunWireAudit(t.Context(), WireAuditOptions{JSONTransport: tr})
+		if err != nil {
+			t.Fatalf("RunWireAudit: %v", err)
+		}
+		if report.JSONGetOK {
+			t.Fatal("expected JSONGetOK == false on SIRI ErrorCondition")
+		}
+		if !strings.Contains(report.JSONError, "Invalid Key") {
+			t.Errorf("JSONError = %q, want Invalid Key", report.JSONError)
+		}
+	})
+
+	t.Run("null-island and out-of-range excluded from VehicleLocationPct and empty snapshot warns", func(t *testing.T) {
+		t.Parallel()
+		var empty bool
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			if empty {
+				if _, err := w.Write([]byte(`{"Siri":{"ServiceDelivery":{"Status":true,"StopMonitoringDelivery":[]}}}`)); err != nil {
+					t.Errorf("write empty json: %v", err)
+				}
+				return
+			}
+			if _, err := w.Write([]byte(`{"Siri":{"ServiceDelivery":{"StopMonitoringDelivery":[{"MonitoredStopVisit":[
+				{"MonitoredVehicleJourney":{"VehicleLocation":{"Latitude":"32.08","Longitude":"34.78"}}},
+				{"MonitoredVehicleJourney":{"VehicleLocation":{"Latitude":"0","Longitude":"0"}}},
+				{"MonitoredVehicleJourney":{"VehicleLocation":{"Latitude":"95.0","Longitude":"34.78"}}},
+				{"MonitoredVehicleJourney":{"VehicleLocation":{"Latitude":"32.08","Longitude":"190.0"}}}
+			]}]}}}`)); err != nil {
+				t.Errorf("write coords json: %v", err)
+			}
+		}))
+		defer srv.Close()
+
+		tr, err := siri.NewJSONGetTransport(newTestUpstreamClient(t, srv.URL), srv.URL, "k")
+		if err != nil {
+			t.Fatalf("NewJSONGetTransport: %v", err)
+		}
+		report, err := RunWireAudit(t.Context(), WireAuditOptions{JSONTransport: tr})
+		if err != nil {
+			t.Fatalf("RunWireAudit: %v", err)
+		}
+		if !report.JSONGetOK || report.TotalVisits != 4 || report.FieldPresence.VehicleLocationPct != 25.0 {
+			t.Fatalf("unexpected report: ok=%v total=%d locPct=%.1f", report.JSONGetOK, report.TotalVisits, report.FieldPresence.VehicleLocationPct)
+		}
+
+		empty = true
+		emptyReport, err := RunWireAudit(t.Context(), WireAuditOptions{JSONTransport: tr})
+		if err != nil {
+			t.Fatalf("RunWireAudit(empty): %v", err)
+		}
+		if !emptyReport.JSONGetOK || emptyReport.TotalVisits != 0 || len(emptyReport.Warnings) == 0 {
+			t.Fatalf("expected JSONGetOK=true and off-hours warning on 0-visit snapshot, got %+v", emptyReport)
+		}
+	})
+
+	t.Run("inspectSOAPAllActiveTrips accepts MOT GetStopMonitoringServiceResponse and rejects unknown XML", func(t *testing.T) {
+		t.Parallel()
+		motXML := `<S:Envelope xmlns:S="http://schemas.xmlsoap.org/soap/envelope/"><S:Body><ns2:GetStopMonitoringServiceResponse xmlns:ns2="http://new.webservice.namespace"><Answer><StopMonitoringDelivery><Status>true</Status><MonitoredStopVisit/></StopMonitoringDelivery></Answer></ns2:GetStopMonitoringServiceResponse></S:Body></S:Envelope>`
+		if ok, msg := inspectSOAPAllActiveTrips(strings.NewReader(motXML)); !ok || msg != "" {
+			t.Fatalf("inspectSOAPAllActiveTrips(MOT) = (%v, %q), want (true, \"\")", ok, msg)
+		}
+		unknownXML := `<S:Envelope xmlns:S="http://schemas.xmlsoap.org/soap/envelope/"><S:Body><Other><MonitoredStopVisit/></Other></S:Body></S:Envelope>`
+		if ok, _ := inspectSOAPAllActiveTrips(strings.NewReader(unknownXML)); ok {
+			t.Fatal("expected inspectSOAPAllActiveTrips to reject unrecognized response element")
+		}
+	})
+}
+
+func TestClassifyIsraelMode_RealMOTAgenciesAndTokenBoundaries(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name      string
+		routeType string
+		agencyID  string
+		agency    string
+		longName  string
+		shortName string
+		desc      string
+		want      string
+	}{
+		{name: "rail by agency id", routeType: "3", agencyID: "2", agency: "", want: modeIsraelRailways},
+		{name: "cfir by agency id", routeType: "0", agencyID: "21", agency: "", want: modeCfir},
+		{name: "dankal by agency id", routeType: "0", agencyID: "22", agency: "", want: modeDankal},
+		{name: "dankal by standalone NTA token", routeType: "0", agencyID: "99", agency: "NTA - Tel Aviv", want: modeDankal},
+		{name: "dankal by Hebrew gershayim NTA", routeType: "0", agencyID: "99", agency: "נת\u05f4ע - נתיבי תחבורה עירוניים", want: modeDankal},
+		{name: "Central does not false-positive as NTA", routeType: "3", agencyID: "99", agency: "Central Bus Lines", want: modeBuses},
+		{name: "Continental does not false-positive as NTA", routeType: "3", agencyID: "99", agency: "Continental Transit", want: modeBuses},
+		{name: "Rental does not false-positive as NTA", routeType: "3", agencyID: "99", agency: "Rental Shuttle", want: modeBuses},
+		{name: "Superbus Haifa Metronit line 5א", routeType: "3", agencyID: "16", agency: "סופרבוס", shortName: "5א", longName: "קריית אתא - חוף הכרמל חיפה", want: modeMetronit},
+		{name: "Superbus Haifa Metronit hub line 1", routeType: "3", agencyID: "16", agency: "סופרבוס", shortName: "1", longName: "מרכזית המפרץ - בת גלים", want: modeMetronit},
+		{name: "Superbus Tiberias Kiryat Shmuel line 1 stays bus", routeType: "3", agencyID: "16", agency: "סופרבוס", shortName: "1", longName: "טבריה מרכז - קריית שמואל", want: modeBuses},
+		{name: "Superbus non-Haifa line 1 stays bus", routeType: "3", agencyID: "16", agency: "סופרבוס", shortName: "1", longName: "טבריה מרכז - טבריה עילית", want: modeBuses},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			if got := classifyIsraelMode(tc.routeType, tc.agencyID, tc.agency, tc.longName, tc.shortName, tc.desc); got != tc.want {
+				t.Errorf("classifyIsraelMode() = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestRunCoverageAudit_EmptySnapshotWarnsAndComputesPercentages(t *testing.T) {
+	t.Parallel()
+
+	gtfsZip := writeZipFile(t, map[string][]byte{
+		"agency.txt": []byte("agency_id,agency_name\n3,אגד\n"),
+		"routes.txt": []byte("route_id,agency_id,route_short_name,route_long_name,route_type\nR1,3,480,ת\"א-י-ם,3\n"),
+	})
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if _, err := w.Write([]byte(`{"Siri":{"ServiceDelivery":{"Status":true,"StopMonitoringDelivery":[]}}}`)); err != nil {
+			t.Errorf("write empty coverage json: %v", err)
+		}
+	}))
+	defer srv.Close()
+
+	tr, err := siri.NewJSONGetTransport(newTestUpstreamClient(t, srv.URL), srv.URL, "k")
+	if err != nil {
+		t.Fatalf("NewJSONGetTransport: %v", err)
+	}
+	report, err := RunCoverageAudit(t.Context(), tr, gtfsZip)
+	if err != nil {
+		t.Fatalf("RunCoverageAudit: %v", err)
+	}
+	if report.TotalVisits != 0 || len(report.Warnings) == 0 {
+		t.Fatalf("expected off-hours warning for 0-visit coverage snapshot, got %+v", report)
+	}
+}
+
+func TestGenerateSyntheticSIRI_DwellShapeDistCoincidentBearingAndSpringEve(t *testing.T) {
+	t.Parallel()
+
+	loc, err := time.LoadLocation("Asia/Jerusalem")
+	if err != nil {
+		t.Fatalf("load Asia/Jerusalem: %v", err)
+	}
+
+	// Build a GTFS zip exercising:
+	// - Unused shape SH-UNUSED with invalid rows (must be skipped)
+	// - Unused stop ST-NODE with blank stop_lat/stop_lon (location_type=3, must be skipped)
+	// - Trip T-DWELL: dwells at ST-2 from 08:10:00 to 08:15:00
+	// - Trip T-SHDIST: shapes.txt omits shape_dist_traveled while stop_times.txt has meters;
+	//   segment 1 (0..1000m in 60s = 60 km/h) vs segment 2 (1000..2000m in 300s = 12 km/h);
+	//   also includes coincident shape points to verify bearing scan.
+	// - Trip T-SPRING-EVE: scheduled 00:15:00..00:45:00 on Friday 2026-03-27 (spring-forward day),
+	//   active at Thursday 2026-03-26T23:30:00+02:00 because noon(2026-03-27)-12h = 2026-03-26T23:00+02:00!
+	gtfsZip := writeZipFile(t, map[string][]byte{
+		"routes.txt": []byte("route_id,agency_id,route_type\nR1,3,3\n"),
+		"calendar.txt": []byte("service_id,monday,tuesday,wednesday,thursday,friday,saturday,sunday,start_date,end_date\n" +
+			"SVC-FRI,0,0,0,0,1,0,0,20260301,20260331\n"),
+		"trips.txt": []byte("route_id,service_id,trip_id,shape_id\n" +
+			"R1,SVC-FRI,T-DWELL,\n" +
+			"R1,SVC-FRI,T-SHDIST,SH-NODIST\n" +
+			"R1,SVC-FRI,T-SPRING-EVE,\n"),
+		"stops.txt": []byte("stop_id,stop_code,stop_name,stop_lat,stop_lon\n" +
+			"ST-NODE,9999,Node Without Coords,,\n" +
+			"ST-1,1001,Stop 1,32.0000,34.8000\n" +
+			"ST-2,1002,Stop 2,32.0090,34.8000\n" +
+			"ST-3,1003,Stop 3,32.0180,34.8000\n"),
+		"stop_times.txt": []byte("trip_id,arrival_time,departure_time,stop_id,stop_sequence,shape_dist_traveled\n" +
+			"T-DWELL,08:00:00,08:00:00,ST-1,1,0\n" +
+			"T-DWELL,08:10:00,08:15:00,ST-2,2,1000\n" +
+			"T-DWELL,08:25:00,08:25:00,ST-3,3,2000\n" +
+			"T-SHDIST,08:00:00,08:00:00,ST-1,1,0\n" +
+			"T-SHDIST,08:01:00,08:01:00,ST-2,2,1000\n" +
+			"T-SHDIST,08:06:00,08:06:00,ST-3,3,2000\n" +
+			"T-SPRING-EVE,00:15:00,00:15:00,ST-1,1,\n" +
+			"T-SPRING-EVE,00:45:00,00:45:00,ST-2,2,\n"),
+		"shapes.txt": []byte("shape_id,shape_pt_lat,shape_pt_lon,shape_pt_sequence\n" +
+			"SH-UNUSED,BADLAT,BADLON,BADSEQ\n" +
+			"SH-NODIST,32.0000,34.8000,1\n" +
+			"SH-NODIST,32.0045,34.8050,2\n" +
+			"SH-NODIST,32.0045,34.8050,3\n" +
+			"SH-NODIST,32.0090,34.8100,4\n" +
+			"SH-NODIST,32.0180,34.8200,5\n"),
+	})
+
+	// 1. Dwell test at 08:12:00 (dwelling at ST-2).
+	dwellRaw, _, err := GenerateSyntheticSIRI(gtfsZip, SynthOptions{
+		TargetTime: time.Date(2026, time.March, 27, 8, 12, 0, 0, loc),
+		MaxTrips:   10,
+		Seed:       1,
+	})
+	if err != nil {
+		t.Fatalf("GenerateSyntheticSIRI(dwell): %v", err)
+	}
+	dwellVisits, err := siri.ParseJSONVisits(bytes.NewReader(dwellRaw))
+	if err != nil {
+		t.Fatalf("ParseJSONVisits(dwell): %v", err)
+	}
+	if len(dwellVisits) != 1 || dwellVisits[0].DatedVehicleJourneyRef != "T-DWELL" {
+		t.Fatalf("expected T-DWELL only, got %+v", dwellVisits)
+	}
+	dv := dwellVisits[0]
+	if math.Abs(dv.Lat-32.0090) > 1e-5 || math.Abs(dv.Lon-34.8000) > 1e-5 {
+		t.Errorf("dwell coords = (%.6f, %.6f), want exact stop ST-2 (32.0090, 34.8000)", dv.Lat, dv.Lon)
+	}
+	if dv.Velocity != 0 {
+		t.Errorf("dwell velocity = %.1f, want 0", dv.Velocity)
+	}
+
+	// 2. Shape interpolation with stop_times shape_dist_traveled + coincident points at 08:00:30.
+	// Segment 1 is 0..1000m in 60s (~60 km/h) whereas trip average is 2000m in 360s (~20 km/h).
+	shRaw, _, err := GenerateSyntheticSIRI(gtfsZip, SynthOptions{
+		TargetTime: time.Date(2026, time.March, 27, 8, 0, 30, 0, loc),
+		MaxTrips:   10,
+		Seed:       1,
+	})
+	if err != nil {
+		t.Fatalf("GenerateSyntheticSIRI(shape): %v", err)
+	}
+	shVisits, err := siri.ParseJSONVisits(bytes.NewReader(shRaw))
+	if err != nil {
+		t.Fatalf("ParseJSONVisits(shape): %v", err)
+	}
+	var shVisit *siri.Visit
+	for i := range shVisits {
+		if shVisits[i].DatedVehicleJourneyRef == "T-SHDIST" {
+			shVisit = &shVisits[i]
+		}
+	}
+	if shVisit == nil {
+		t.Fatalf("expected T-SHDIST in visits: %+v", shVisits)
+	}
+	// Bearing must follow northeast (~40°), NOT fake 0° from coincident points (seq 2 == seq 3).
+	if shVisit.Bearing < 30 || shVisit.Bearing > 55 {
+		t.Errorf("coincident-point shape bearing = %.1f, want ~42 deg", shVisit.Bearing)
+	}
+	// Segment velocity (~60 km/h) must be clearly higher than trip average (~20-27 km/h).
+	if shVisit.Velocity < 50 {
+		t.Errorf("segment velocity = %.1f km/h, want >= 50 km/h (active segment speed, not trip average)", shVisit.Velocity)
+	}
+
+	// 3. Spring-forward DST eve: 2026-03-26 23:30+02:00 must emit T-SPRING-EVE from service_date 2026-03-27.
+	eveRaw, eveSummary, err := GenerateSyntheticSIRI(gtfsZip, SynthOptions{
+		TargetTime: time.Date(2026, time.March, 26, 23, 30, 0, 0, loc),
+		MaxTrips:   10,
+		Seed:       1,
+	})
+	if err != nil {
+		t.Fatalf("GenerateSyntheticSIRI(spring-eve): %v", err)
+	}
+	if len(eveSummary.ActiveServiceDates) != 3 {
+		t.Fatalf("ActiveServiceDates = %v, want 3 dates on >=23:00 target", eveSummary.ActiveServiceDates)
+	}
+	eveVisits, err := siri.ParseJSONVisits(bytes.NewReader(eveRaw))
+	if err != nil {
+		t.Fatalf("ParseJSONVisits(spring-eve): %v", err)
+	}
+	if len(eveVisits) != 1 || eveVisits[0].DatedVehicleJourneyRef != "T-SPRING-EVE" || eveVisits[0].DataFrameRef != "2026-03-27" {
+		t.Fatalf("expected T-SPRING-EVE on 2026-03-27, got %+v", eveVisits)
+	}
+
+	// 4. Antipodal haversine must not return NaN.
+	if d := haversineMeters(0, 0, 0, 180); math.IsNaN(d) || d <= 0 {
+		t.Errorf("haversineMeters(antipodal) = %v, want finite positive distance", d)
+	}
+
+	// 5. Monotonic shapes.txt shape_dist_traveled interpolates directly on pts[i].dist.
+	pts := []synthShapePoint{
+		{lat: 32.0000, lon: 34.8000, seq: 1, cumDist: 0, dist: 0, hasDist: true},
+		{lat: 32.0100, lon: 34.8000, seq: 2, cumDist: haversineMeters(32.0000, 34.8000, 32.0100, 34.8000), dist: 100, hasDist: true},
+		{lat: 32.0100, lon: 34.8100, seq: 3, cumDist: haversineMeters(32.0000, 34.8000, 32.0100, 34.8000) + haversineMeters(32.0100, 34.8000, 32.0100, 34.8100), dist: 1000, hasDist: true},
+	}
+	prevST := synthStopTime{departure: 8 * time.Hour, shapeDist: 0, hasDist: true}
+	nextST := synthStopTime{arrival: 8*time.Hour + 2*time.Minute, shapeDist: 100, hasDist: true}
+	lastST := synthStopTime{arrival: 8*time.Hour + 20*time.Minute, shapeDist: 1000, hasDist: true}
+	lat, lon, brg, vel := interpolateAlongShape(pts, prevST, nextST, lastST, 8*time.Hour+time.Minute, 8*time.Hour, 8*time.Hour+20*time.Minute)
+	if math.Abs(lat-32.0050) > 1e-5 || math.Abs(lon-34.8000) > 1e-5 {
+		t.Errorf("monotonic shape_dist coords = (%.6f, %.6f), want (32.0050, 34.8000)", lat, lon)
+	}
+	if brg > 1.0 && brg < 359.0 {
+		t.Errorf("bearing = %.1f, want due north (~0)", brg)
+	}
+	if vel < 30 || vel > 40 {
+		t.Errorf("segment velocity = %.1f km/h, want ~33.4 km/h", vel)
+	}
+}
+
+type edgeRailTransport struct {
+	mu    sync.Mutex
+	calls map[string]int
+	base  time.Time
+}
+
+func (e *edgeRailTransport) Name() string { return "json_get" }
+
+func (e *edgeRailTransport) FetchAllActiveTrips(_ context.Context) (siri.StreamResponse, error) {
+	return siri.StreamResponse{}, io.EOF
+}
+
+func (e *edgeRailTransport) FetchStopMonitoring(_ context.Context, stopCode string) (siri.StreamResponse, error) {
+	e.mu.Lock()
+	pass := e.calls[stopCode]
+	e.calls[stopCode] = pass + 1
+	e.mu.Unlock()
+
+	if stopCode == "37002" && pass == 0 {
+		return siri.StreamResponse{}, &siri.HTTPStatusError{Transport: "json_get", StatusCode: http.StatusTooManyRequests}
+	}
+	if stopCode == "37002" && pass == 1 {
+		// Return huge invalid JSON body so failed partial wire bytes would skew AvgBytesPerRequest if not excluded.
+		badBody := strings.Repeat("x", 10000) + "429"
+		return siri.StreamResponse{
+			Body:        io.NopCloser(strings.NewReader(badBody)),
+			ContentType: "application/json",
+			StatusCode:  http.StatusOK,
+			FetchedAt:   time.Now().UTC(),
+		}, nil
+	}
+
+	var visits []map[string]any
+	if stopCode == "37001" && pass == 0 {
+		visits = []map[string]any{
+			{
+				// Origin terminal: only ExpectedDepartureTime, disappears AFTER ETA (+3s lag).
+				"MonitoredVehicleJourney": map[string]any{
+					"LineRef":     "9001",
+					"OperatorRef": "2",
+					"FramedVehicleJourneyRef": map[string]any{
+						"DataFrameRef":           "2026-03-27",
+						"DatedVehicleJourneyRef": "ORIGIN-DEP",
+					},
+					"MonitoredCall": map[string]any{
+						"StopPointRef":          stopCode,
+						"ExpectedDepartureTime": e.base.Add(1 * time.Second).Format(time.RFC3339),
+					},
+				},
+			},
+			{
+				// Early cancellation: ETA is far in future (base+60s), disappears on pass 1 (lag < 0).
+				"MonitoredVehicleJourney": map[string]any{
+					"LineRef":     "9002",
+					"OperatorRef": "2",
+					"FramedVehicleJourneyRef": map[string]any{
+						"DataFrameRef":           "2026-03-27",
+						"DatedVehicleJourneyRef": "EARLY-CANCEL",
+					},
+					"MonitoredCall": map[string]any{
+						"StopPointRef":        stopCode,
+						"ExpectedArrivalTime": e.base.Add(60 * time.Second).Format(time.RFC3339),
+					},
+				},
+			},
+		}
+	}
+
+	raw, err := json.Marshal(map[string]any{
+		"Siri": map[string]any{
+			"ServiceDelivery": map[string]any{
+				"StopMonitoringDelivery": []map[string]any{{"MonitoredStopVisit": visits}},
+			},
+		},
+	})
+	if err != nil {
+		return siri.StreamResponse{}, err
+	}
+	return siri.StreamResponse{
+		Body:          io.NopCloser(bytes.NewReader(raw)),
+		ContentType:   "application/json",
+		StatusCode:    http.StatusOK,
+		FetchedAt:     time.Now().UTC(),
+		ContentLength: int64(len(raw)),
+	}, nil
+}
+
+func TestRunRailProbe_OriginDepartureEarlyCancelTyped429AndEgressAccounting(t *testing.T) {
+	t.Parallel()
+
+	stations := []gtfs.RailStation{
+		{StopID: "S1", StopCode: "37001"},
+		{StopID: "S2", StopCode: "37002"},
+	}
+
+	synctest.Test(t, func(st *testing.T) {
+		fake := &edgeRailTransport{
+			calls: make(map[string]int),
+			base:  time.Now().UTC(),
+		}
+		report, err := RunRailProbe(st.Context(), fake, stations, RailProbeOptions{
+			Window: 4 * time.Second,
+			Passes: 2,
+		})
+		if err != nil {
+			st.Fatalf("RunRailProbe: %v", err)
+		}
+		// 2 successes on 37001, 2 failures on 37002 (one typed 429, one malformed JSON mentioning "429").
+		if report.SuccessCount != 2 || report.ErrorCount != 2 || report.RateLimitCount != 1 {
+			st.Fatalf("counts ok=%d err=%d 429=%d, want 2/2/1", report.SuccessCount, report.ErrorCount, report.RateLimitCount)
+		}
+		if report.ExpectedArrivalCoveragePct != 100.0 {
+			t.Errorf("ExpectedArrivalCoveragePct = %.1f, want 100.0 (origin ExpectedDepartureTime included)", report.ExpectedArrivalCoveragePct)
+		}
+		if report.DisappearanceLagStats.Samples != 1 || report.DisappearanceLagStats.EarlyDisappearances != 1 {
+			st.Fatalf("lag stats = %+v, want Samples=1 EarlyDisappearances=1", report.DisappearanceLagStats)
+		}
+		if report.DisappearanceLagStats.MinSec < 0 {
+			st.Errorf("MinSec = %.2f, early disappearance must not pollute lag percentiles", report.DisappearanceLagStats.MinSec)
+		}
+		// Failed 10,000-byte malformed response must NOT inflate AvgBytesPerRequest.
+		if report.AvgBytesPerRequest > 1000 {
+			st.Errorf("AvgBytesPerRequest = %.1f, failed partial bytes leaked into average", report.AvgBytesPerRequest)
+		}
+	})
+}
+
+func TestRunAlertsAudit_UsesDeduplicatedUniqueMissingRouteID(t *testing.T) {
+	t.Parallel()
+
+	dupFeed := &gtfsrt.FeedMessage{
+		Header: &gtfsrt.FeedHeader{GtfsRealtimeVersion: new("2.0")},
+		Entity: []*gtfsrt.FeedEntity{
+			{
+				Id: new("a1"),
+				Alert: &gtfsrt.Alert{
+					HeaderText: &gtfsrt.TranslatedString{
+						Translation: []*gtfsrt.TranslatedString_Translation{{Text: new("הודעה חוזרת"), Language: new("he")}},
+					},
+				},
+			},
+			{
+				Id: new("a2"),
+				Alert: &gtfsrt.Alert{
+					HeaderText: &gtfsrt.TranslatedString{
+						Translation: []*gtfsrt.TranslatedString_Translation{{Text: new("הודעה חוזרת"), Language: new("he")}},
+					},
+				},
+			},
+		},
+	}
+	raw, err := proto.Marshal(dupFeed)
+	if err != nil {
+		t.Fatalf("proto.Marshal: %v", err)
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/x-protobuf")
+		if _, writeErr := w.Write(raw); writeErr != nil {
+			t.Errorf("write alerts proto: %v", writeErr)
+		}
+	}))
+	defer srv.Close()
+
+	fetcher, err := alerts.NewFetcher(newTestUpstreamClient(t, srv.URL), srv.URL, "", "")
+	if err != nil {
+		t.Fatalf("NewFetcher: %v", err)
+	}
+	report, _, err := RunAlertsAudit(t.Context(), fetcher, 10)
+	if err != nil {
+		t.Fatalf("RunAlertsAudit: %v", err)
+	}
+	if report.Summary.MissingRouteID != 2 || report.Summary.UniqueMissingRouteID != 1 {
+		t.Fatalf("summary = %+v, want MissingRouteID=2 UniqueMissingRouteID=1", report.Summary)
+	}
+	if report.EstimatedDailyLLMParseCalls != 1*assumedDailyAlertTurnover {
+		t.Errorf("EstimatedDailyLLMParseCalls = %d, want %d (deduplicated)", report.EstimatedDailyLLMParseCalls, assumedDailyAlertTurnover)
+	}
+}
+
+func TestRunGTFSAudit_FallbackHead403FallsBackToRangedGET(t *testing.T) {
+	t.Parallel()
+
+	primarySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		if _, writeErr := w.Write([]byte("zip-body")); writeErr != nil {
+			t.Errorf("write primary zip: %v", writeErr)
+		}
+	}))
+	defer primarySrv.Close()
+
+	var sawRange string
+	fallbackSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodHead {
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+		sawRange = r.Header.Get("Range")
+		w.WriteHeader(http.StatusPartialContent)
+		if _, writeErr := w.Write([]byte("PK\x03\x04partial")); writeErr != nil {
+			t.Errorf("write fallback partial: %v", writeErr)
+		}
+	}))
+	defer fallbackSrv.Close()
+
+	report, err := RunGTFSAudit(t.Context(), GTFSAuditConfig{
+		PrimaryURL:  primarySrv.URL,
+		FallbackURL: fallbackSrv.URL,
+		Attempts:    1,
+	}, newTestUpstreamClient(t, primarySrv.URL), newTestUpstreamClient(t, fallbackSrv.URL))
+	if err != nil {
+		t.Fatalf("RunGTFSAudit: %v", err)
+	}
+	if !report.FallbackReachable || report.FallbackStatusCode != http.StatusPartialContent {
+		t.Fatalf("expected reachable 206 fallback after HEAD 403, got %+v", report)
+	}
+	if sawRange != "bytes=0-1023" {
+		t.Errorf("Range header = %q, want bytes=0-1023", sawRange)
+	}
+}
+
+func TestRunWireAudit_PopulatesHTTPStatusCodesAndSOAPFaultDetailOnNon200(t *testing.T) {
+	t.Parallel()
+
+	const soapRequestorRef = "wire-audit-soap-ref-999"
+	jsonSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusTooManyRequests)
+	}))
+	defer jsonSrv.Close()
+
+	soapSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/xml; charset=utf-8")
+		w.WriteHeader(http.StatusInternalServerError)
+		_, err := w.Write([]byte(`<?xml version="1.0" encoding="UTF-8"?>
+<soap:Envelope xmlns:soap="http://schemas.xmlsoap.org/soap/envelope/">
+  <soap:Body>
+    <soap:Fault>
+      <faultcode>soap:Client</faultcode>
+      <faultstring>AllActiveTripsFilter rejected for ` + soapRequestorRef + `</faultstring>
+    </soap:Fault>
+  </soap:Body>
+</soap:Envelope>`))
+		if err != nil {
+			t.Errorf("write soap 500 fault: %v", err)
+		}
+	}))
+	defer soapSrv.Close()
+
+	client := newTestUpstreamClient(t, jsonSrv.URL, soapSrv.URL)
+	jsonTr, err := siri.NewJSONGetTransport(client, jsonSrv.URL, "json-key")
+	if err != nil {
+		t.Fatalf("NewJSONGetTransport: %v", err)
+	}
+	soapTr, err := siri.NewSOAPTransport(client, soapSrv.URL, soapRequestorRef, "")
+	if err != nil {
+		t.Fatalf("NewSOAPTransport: %v", err)
+	}
+
+	report, err := RunWireAudit(t.Context(), WireAuditOptions{
+		JSONTransport: jsonTr,
+		SOAPTransport: soapTr,
+	})
+	if err != nil {
+		t.Fatalf("RunWireAudit: %v", err)
+	}
+	if report.JSONGetOK || report.JSONStatusCode != http.StatusTooManyRequests {
+		t.Errorf("JSON ok=%v status=%d, want false/429", report.JSONGetOK, report.JSONStatusCode)
+	}
+	if report.SOAPAllActiveTripsSupported || report.SOAPStatusCode != http.StatusInternalServerError {
+		t.Errorf("SOAP supported=%v status=%d, want false/500", report.SOAPAllActiveTripsSupported, report.SOAPStatusCode)
+	}
+	if !strings.Contains(report.SOAPError, "soap:Client: AllActiveTripsFilter rejected for REDACTED") {
+		t.Errorf("SOAPError = %q, want sanitized SOAP fault detail", report.SOAPError)
+	}
+	if strings.Contains(report.SOAPError, soapRequestorRef) {
+		t.Errorf("SOAPError leaked secret: %q", report.SOAPError)
+	}
+}
+
+func TestInspectSOAPAllActiveTrips_IgnoresVisitStatusAndJoinsErrorConditionChunks(t *testing.T) {
+	t.Parallel()
+
+	t.Run("ignores Status=false nested inside MonitoredStopVisit", func(t *testing.T) {
+		t.Parallel()
+		xmlBody := `<?xml version="1.0" encoding="UTF-8"?>
+<S:Envelope xmlns:S="http://schemas.xmlsoap.org/soap/envelope/">
+  <S:Body>
+    <GetStopMonitoringServiceResponse>
+      <Answer>
+        <StopMonitoringDelivery>
+          <Status>true</Status>
+          <MonitoredStopVisit>
+            <MonitoredVehicleJourney>
+              <LineRef>240</LineRef>
+              <Status>false</Status>
+            </MonitoredVehicleJourney>
+          </MonitoredStopVisit>
+        </StopMonitoringDelivery>
+      </Answer>
+    </GetStopMonitoringServiceResponse>
+  </S:Body>
+</S:Envelope>`
+		ok, errMsg := inspectSOAPAllActiveTrips(strings.NewReader(xmlBody))
+		if !ok || errMsg != "" {
+			t.Fatalf("inspectSOAPAllActiveTrips() = (%v, %q), want (true, \"\")", ok, errMsg)
+		}
+	})
+
+	t.Run("joins multiple ErrorCondition text chunks with colon-space", func(t *testing.T) {
+		t.Parallel()
+		xmlBody := `<?xml version="1.0" encoding="UTF-8"?>
+<S:Envelope xmlns:S="http://schemas.xmlsoap.org/soap/envelope/">
+  <S:Body>
+    <GetStopMonitoringServiceResponse>
+      <Answer>
+        <StopMonitoringDelivery>
+          <ErrorCondition>
+            <AccessNotAllowedError><ErrorText>Invalid API key</ErrorText></AccessNotAllowedError>
+            <Description>Contact MOT support</Description>
+          </ErrorCondition>
+        </StopMonitoringDelivery>
+      </Answer>
+    </GetStopMonitoringServiceResponse>
+  </S:Body>
+</S:Envelope>`
+		ok, errMsg := inspectSOAPAllActiveTrips(strings.NewReader(xmlBody))
+		if ok {
+			t.Fatal("expected supported == false on ErrorCondition")
+		}
+		if errMsg != "Invalid API key: Contact MOT support" {
+			t.Fatalf("errMsg = %q, want %q", errMsg, "Invalid API key: Contact MOT support")
+		}
+	})
+}
+
+func TestSynthSIRI_MissingLastStopDistUnitMismatchZeroSegAndVelocityCap(t *testing.T) {
+	t.Parallel()
+
+	// Northbound straight shape ~11.12 km long (32.00 -> 32.10 deg latitude),
+	// turning east at the terminus (32.10, 34.80 -> 32.10, 34.81) so terminus bearing (~90°)
+	// is clearly distinct from mid-route bearing (~0°).
+	dNorth := haversineMeters(32.00, 34.80, 32.10, 34.80)
+	dEast := haversineMeters(32.10, 34.80, 32.10, 34.81)
+	ptsNoDist := []synthShapePoint{
+		{lat: 32.00, lon: 34.80, seq: 1, cumDist: 0},
+		{lat: 32.10, lon: 34.80, seq: 2, cumDist: dNorth},
+		{lat: 32.10, lon: 34.81, seq: 3, cumDist: dNorth + dEast},
+	}
+
+	t.Run("missing lastST.hasDist with meter stop_times does not teleport to terminus", func(t *testing.T) {
+		t.Parallel()
+		prevST := synthStopTime{departure: 8 * time.Hour, shapeDist: 0, hasDist: true}
+		nextST := synthStopTime{arrival: 8*time.Hour + 2*time.Minute, shapeDist: 1000, hasDist: true}
+		lastST := synthStopTime{arrival: 8*time.Hour + 20*time.Minute, hasDist: false}
+
+		lat, lon, _, vel := interpolateAlongShape(ptsNoDist, prevST, nextST, lastST, 8*time.Hour+time.Minute, 8*time.Hour, 8*time.Hour+20*time.Minute)
+		// Halfway along 0..1000m is 500m (~0.0045 deg north of 32.00), nowhere near terminus (32.10).
+		if lat > 32.02 || math.Abs(lon-34.80) > 1e-5 {
+			t.Fatalf("missing lastST teleported vehicle to (%.5f, %.5f), want ~32.0045, 34.80", lat, lon)
+		}
+		if vel < 25 || vel > 35 {
+			t.Errorf("velocity = %.1f km/h, want ~30 km/h", vel)
+		}
+	})
+
+	t.Run("missing lastST.hasDist with out-of-scale stop_times falls back to time fraction", func(t *testing.T) {
+		t.Parallel()
+		prevST := synthStopTime{departure: 8 * time.Hour, shapeDist: 0, hasDist: true}
+		nextST := synthStopTime{arrival: 8*time.Hour + 2*time.Minute, shapeDist: 50000, hasDist: true}
+		lastST := synthStopTime{arrival: 8*time.Hour + 20*time.Minute, hasDist: false}
+
+		// 10m into a 20m trip -> 50% of shape (~32.054), NOT clamped at terminus 32.10.
+		lat, _, _, _ := interpolateAlongShape(ptsNoDist, prevST, nextST, lastST, 8*time.Hour+10*time.Minute, 8*time.Hour, 8*time.Hour+20*time.Minute)
+		if lat < 32.04 || lat > 32.07 {
+			t.Fatalf("out-of-scale fallback lat = %.5f, want ~32.054 (time fraction)", lat)
+		}
+	})
+
+	t.Run("km shapes.txt with meter stop_times rescales into shape domain instead of terminus pileup", func(t *testing.T) {
+		t.Parallel()
+		totalKm := (dNorth + dEast) / 1000.0
+		ptsKm := []synthShapePoint{
+			{lat: 32.00, lon: 34.80, seq: 1, cumDist: 0, dist: 0, hasDist: true},
+			{lat: 32.10, lon: 34.80, seq: 2, cumDist: dNorth, dist: dNorth / 1000.0, hasDist: true},
+			{lat: 32.10, lon: 34.81, seq: 3, cumDist: dNorth + dEast, dist: totalKm, hasDist: true},
+		}
+		prevST := synthStopTime{stopID: "S1", departure: 8 * time.Hour, shapeDist: 0, hasDist: true}
+		nextST := synthStopTime{stopID: "S2", arrival: 8*time.Hour + 2*time.Minute, shapeDist: 1000, hasDist: true}
+		lastST := synthStopTime{stopID: "S3", arrival: 8*time.Hour + 20*time.Minute, shapeDist: dNorth + dEast, hasDist: true}
+
+		lat, lon, brg, vel := interpolateAlongShape(ptsKm, prevST, nextST, lastST, 8*time.Hour+time.Minute, 8*time.Hour, 8*time.Hour+20*time.Minute)
+		if lat > 32.02 || math.Abs(lon-34.80) > 1e-5 {
+			t.Fatalf("km-vs-meter mismatch piled vehicle up at (%.5f, %.5f), want ~32.0045, 34.80", lat, lon)
+		}
+		if brg > 5 && brg < 355 {
+			t.Errorf("bearing = %.1f, want due north (~0°)", brg)
+		}
+		if vel < 25 || vel > 35 {
+			t.Errorf("velocity = %.1f km/h, want ~30 km/h", vel)
+		}
+
+		// Also verify dwellForwardBearing rescales rather than clamping to the eastward terminus leg (~90°).
+		dwellBrg := dwellForwardBearing([]synthStopTime{prevST, nextST, lastST}, 1, map[string]synthStop{}, ptsKm)
+		if dwellBrg > 5 && dwellBrg < 355 {
+			t.Errorf("dwellForwardBearing = %.1f, want northbound (~0°), not terminus eastbound (~90°)", dwellBrg)
+		}
+	})
+
+	t.Run("zero-distance segment keeps velocity 0 instead of falling back to trip average", func(t *testing.T) {
+		t.Parallel()
+		prevST := synthStopTime{departure: 8 * time.Hour, shapeDist: 1000, hasDist: true}
+		nextST := synthStopTime{arrival: 8*time.Hour + 2*time.Minute, shapeDist: 1000, hasDist: true}
+		lastST := synthStopTime{arrival: 8*time.Hour + 20*time.Minute, shapeDist: dNorth + dEast, hasDist: true}
+
+		_, _, _, vel := interpolateAlongShape(ptsNoDist, prevST, nextST, lastST, 8*time.Hour+time.Minute, 8*time.Hour, 8*time.Hour+20*time.Minute)
+		if vel != 0 {
+			t.Fatalf("zero-distance segment velocity = %.2f km/h, want 0", vel)
+		}
+	})
+
+	t.Run("absurd segment speed above 160 km/h falls back to capped trip average", func(t *testing.T) {
+		t.Parallel()
+		// 1000m in 5s = 720 km/h > 160 km/h; trip average is ~12 km in 20m = ~36 km/h.
+		prevST := synthStopTime{departure: 8 * time.Hour, shapeDist: 0, hasDist: true}
+		nextST := synthStopTime{arrival: 8*time.Hour + 5*time.Second, shapeDist: 1000, hasDist: true}
+		lastST := synthStopTime{arrival: 8*time.Hour + 20*time.Minute, shapeDist: dNorth + dEast, hasDist: true}
+
+		_, _, _, vel := interpolateAlongShape(ptsNoDist, prevST, nextST, lastST, 8*time.Hour+2*time.Second, 8*time.Hour, 8*time.Hour+20*time.Minute)
+		if vel > maxSynthVelocityKmh || vel < 30 || vel > 45 {
+			t.Fatalf("capped velocity = %.2f km/h, want trip average (~36 km/h) <= %.0f", vel, maxSynthVelocityKmh)
+		}
+	})
+}
+
+func TestGenerateSyntheticSIRI_RejectsNonFiniteAndOutOfRangeCoordinatesCleanly(t *testing.T) {
+	t.Parallel()
+
+	loc, err := time.LoadLocation("Asia/Jerusalem")
+	if err != nil {
+		t.Fatalf("load Asia/Jerusalem: %v", err)
+	}
+	target := time.Date(2026, time.March, 27, 8, 30, 0, 0, loc)
+
+	cases := []struct {
+		name      string
+		stopsCSV  string
+		shapesCSV string
+	}{
+		{
+			name:     "NaN stop_lat",
+			stopsCSV: "stop_id,stop_code,stop_lat,stop_lon\nS1,1,NaN,34.8\nS2,2,32.1,34.8\n",
+		},
+		{
+			name:     "out of range stop_lon",
+			stopsCSV: "stop_id,stop_code,stop_lat,stop_lon\nS1,1,32.0,181.5\nS2,2,32.1,34.8\n",
+		},
+		{
+			name:      "Inf shape_pt_lat",
+			stopsCSV:  "stop_id,stop_code,stop_lat,stop_lon\nS1,1,32.0,34.8\nS2,2,32.1,34.8\n",
+			shapesCSV: "shape_id,shape_pt_lat,shape_pt_lon,shape_pt_sequence\nSH1,Inf,34.8,1\nSH1,32.1,34.8,2\n",
+		},
+		{
+			name:      "out of range shape_pt_lat",
+			stopsCSV:  "stop_id,stop_code,stop_lat,stop_lon\nS1,1,32.0,34.8\nS2,2,32.1,34.8\n",
+			shapesCSV: "shape_id,shape_pt_lat,shape_pt_lon,shape_pt_sequence\nSH1,-91.0,34.8,1\nSH1,32.1,34.8,2\n",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			files := map[string][]byte{
+				"routes.txt": []byte("route_id,agency_id,route_type\nR1,3,3\n"),
+				"trips.txt":  []byte("route_id,service_id,trip_id,shape_id\nR1,SVC,T1,SH1\n"),
+				"stops.txt":  []byte(tc.stopsCSV),
+				"stop_times.txt": []byte("trip_id,arrival_time,departure_time,stop_id,stop_sequence\n" +
+					"T1,08:00:00,08:00:00,S1,1\n" +
+					"T1,09:00:00,09:00:00,S2,2\n"),
+			}
+			if tc.shapesCSV != "" {
+				files["shapes.txt"] = []byte(tc.shapesCSV)
+			}
+			zipPath := writeZipFile(t, files)
+			_, _, genErr := GenerateSyntheticSIRI(zipPath, SynthOptions{TargetTime: target, MaxTrips: 10})
+			if genErr == nil {
+				t.Fatalf("expected error for %s, got nil", tc.name)
+			}
+			if strings.Contains(genErr.Error(), "%!w(<nil>)") {
+				t.Errorf("error contains formatting bug %%!w(<nil>): %q", genErr.Error())
+			}
+		})
+	}
+}
+
+type probeRoundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f probeRoundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+type errReadCloser struct{ err error }
+
+func (e errReadCloser) Read(_ []byte) (int, error) { return 0, e.err }
+func (e errReadCloser) Close() error               { return nil }
+
+func TestRunWireAudit_HTTPSProbeBodyDrainErrorMarksProbeNotOK(t *testing.T) {
+	t.Parallel()
+
+	jsonSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if _, err := w.Write([]byte(`{"Siri":{"ServiceDelivery":{"Status":true,"StopMonitoringDelivery":[]}}}`)); err != nil {
+			t.Errorf("write json: %v", err)
+		}
+	}))
+	defer jsonSrv.Close()
+
+	jsonTr, err := siri.NewJSONGetTransport(newTestUpstreamClient(t, jsonSrv.URL), jsonSrv.URL, "k")
+	if err != nil {
+		t.Fatalf("NewJSONGetTransport: %v", err)
+	}
+
+	failingProbeClient := &http.Client{
+		Transport: probeRoundTripFunc(func(_ *http.Request) (*http.Response, error) {
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     make(http.Header),
+				Body:       errReadCloser{err: io.ErrUnexpectedEOF},
+			}, nil
+		}),
+	}
+
+	report, err := RunWireAudit(t.Context(), WireAuditOptions{
+		JSONTransport: jsonTr,
+		HTTPSProbeURL: "https://mot.example.test/health",
+		ProbeClient:   failingProbeClient,
+	})
+	if err != nil {
+		t.Fatalf("RunWireAudit: %v", err)
+	}
+	if !report.HTTPSProbeAttempted {
+		t.Fatal("expected HTTPSProbeAttempted == true")
+	}
+	if report.HTTPSProbeStatusCode != http.StatusOK {
+		t.Errorf("HTTPSProbeStatusCode = %d, want 200", report.HTTPSProbeStatusCode)
+	}
+	if report.HTTPSProbeOK {
+		t.Fatal("expected HTTPSProbeOK == false when body drain fails")
+	}
+	if !strings.Contains(report.HTTPSProbeError, io.ErrUnexpectedEOF.Error()) {
+		t.Errorf("HTTPSProbeError = %q, want drain error", report.HTTPSProbeError)
 	}
 }

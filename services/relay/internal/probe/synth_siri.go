@@ -22,10 +22,11 @@ import (
 )
 
 const (
-	jerusalemTZ      = "Asia/Jerusalem"
-	defaultMaxTrips  = 200
-	earthRadiusMeter = 6_371_000.0
-	seedStreamSalt   = uint64(0x9e3779b97f4a7c15)
+	jerusalemTZ         = "Asia/Jerusalem"
+	defaultMaxTrips     = 200
+	earthRadiusMeter    = 6_371_000.0
+	maxSynthVelocityKmh = 160.0
+	seedStreamSalt      = uint64(0x9e3779b97f4a7c15)
 )
 
 // SynthOptions configures GenerateSyntheticSIRI.
@@ -232,6 +233,16 @@ func GenerateSyntheticSIRI(gtfsZipPath string, opts SynthOptions) (payload []byt
 			origin:  currNoon.Add(-12 * time.Hour),
 		},
 	}
+	if target.Hour() >= 23 {
+		// On spring-forward DST eve, next service day's (local_noon - 12h) starts at 23:00.
+		nextNoon := time.Date(ty, tm, td+1, 12, 0, 0, 0, loc)
+		days = append(days, serviceDayWindow{
+			isoDate: nextNoon.Format("2006-01-02"),
+			ymd:     nextNoon.Format("20060102"),
+			weekday: nextNoon.Weekday(),
+			origin:  nextNoon.Add(-12 * time.Hour),
+		})
+	}
 
 	data, err := loadSynthGTFS(gtfsZipPath, days)
 	if err != nil {
@@ -299,11 +310,15 @@ func GenerateSyntheticSIRI(gtfsZipPath string, opts SynthOptions) (payload []byt
 
 	targetStr := target.Format(time.RFC3339)
 	visits := make([]synthMonitoredStopVisit, 0, len(candidates))
+	activeDates := make([]string, 0, len(days))
+	for _, day := range days {
+		activeDates = append(activeDates, day.isoDate)
+	}
 	summary = SynthSummary{
 		TargetTime:         targetStr,
 		MaxTrips:           maxTrips,
 		Seed:               opts.Seed,
-		ActiveServiceDates: []string{days[0].isoDate, days[1].isoDate},
+		ActiveServiceDates: activeDates,
 		ActiveTripsTotal:   activeTotal,
 		TripsEmitted:       len(candidates),
 	}
@@ -374,6 +389,40 @@ func buildCandidate(
 	shapes map[string][]synthShapePoint,
 	effectiveOffset, firstDep, lastArr time.Duration,
 ) (synthCandidate, bool) {
+	shapePts := shapes[trip.shapeID]
+	hasShape := trip.shapeID != "" && len(shapePts) >= 2
+	lastST := stList[len(stList)-1]
+
+	// Detect stop dwell: vehicle is stationary at stop k with velocity 0 and
+	// forward heading along the next non-degenerate segment.
+	for k, st := range stList {
+		if st.arrival <= effectiveOffset && effectiveOffset <= st.departure {
+			stopK, okStop := stops[st.stopID]
+			if !okStop {
+				return synthCandidate{}, false
+			}
+			stopPointRef := stopK.stopCode
+			if stopPointRef == "" {
+				stopPointRef = stopK.stopID
+			}
+			return synthCandidate{
+				serviceDate:    day.isoDate,
+				tripID:         trip.tripID,
+				lineRef:        trip.routeID,
+				operatorRef:    route.agencyID,
+				originAimedDep: day.origin.Add(firstDep).Format(time.RFC3339),
+				stopPointRef:   stopPointRef,
+				aimedArrival:   day.origin.Add(st.arrival).Format(time.RFC3339),
+				lat:            stopK.lat,
+				lon:            stopK.lon,
+				bearing:        dwellForwardBearing(stList, k, stops, shapePts),
+				velocityKmh:    0,
+				usedShape:      hasShape,
+				isPostMidnight: firstDep >= 24*time.Hour || effectiveOffset >= 24*time.Hour,
+			}, true
+		}
+	}
+
 	segIdx := 0
 	for i := range len(stList) - 1 {
 		if effectiveOffset >= stList[i].departure && effectiveOffset <= stList[i+1].arrival {
@@ -395,9 +444,8 @@ func buildCandidate(
 	var lat, lon, bearing, velocityKmh float64
 	usedShape := false
 
-	shapePts := shapes[trip.shapeID]
-	if trip.shapeID != "" && len(shapePts) >= 2 {
-		lat, lon, bearing, velocityKmh = interpolateAlongShape(shapePts, prevST, nextST, effectiveOffset, firstDep, lastArr)
+	if hasShape {
+		lat, lon, bearing, velocityKmh = interpolateAlongShape(shapePts, prevST, nextST, lastST, effectiveOffset, firstDep, lastArr)
 		usedShape = true
 	} else {
 		lat, lon, bearing, velocityKmh = interpolateStraightLine(prevStop, nextStop, prevST, nextST, effectiveOffset)
@@ -425,45 +473,231 @@ func buildCandidate(
 	}, true
 }
 
-func interpolateAlongShape(
-	pts []synthShapePoint,
-	prevST, nextST synthStopTime,
-	effectiveOffset, firstDep, lastArr time.Duration,
-) (lat, lon, bearing, velocityKmh float64) {
-	totalDist := pts[len(pts)-1].cumDist
-	var targetDist float64
-	if prevST.hasDist && nextST.hasDist && nextST.shapeDist > prevST.shapeDist && pts[len(pts)-1].hasDist && pts[len(pts)-1].dist > 0 {
-		segFrac := segmentFraction(effectiveOffset, prevST.departure, nextST.arrival)
-		distVal := prevST.shapeDist + segFrac*(nextST.shapeDist-prevST.shapeDist)
-		ratio := clamp01(distVal / pts[len(pts)-1].dist)
-		targetDist = ratio * totalDist
-	} else {
-		tripFrac := segmentFraction(effectiveOffset, firstDep, lastArr)
-		targetDist = tripFrac * totalDist
+func dwellForwardBearing(stList []synthStopTime, k int, stops map[string]synthStop, shapePts []synthShapePoint) float64 {
+	st := stList[k]
+	if len(shapePts) >= 2 && st.hasDist {
+		lastST := stList[len(stList)-1]
+		if shapeHasMonotonicDist(shapePts) {
+			if scale, ok := scaleForShapeDist(shapePts, st.shapeDist, lastST); ok {
+				clamped := min(max(st.shapeDist*scale, shapePts[0].dist), shapePts[len(shapePts)-1].dist)
+				idx, _ := locateOnShapeDist(shapePts, clamped)
+				return bearingAlongShape(shapePts, idx)
+			}
+		}
+		totalCum := shapePts[len(shapePts)-1].cumDist
+		if totalCum > 0 {
+			if targetCum, _, _, ok := mapStopDistToCumDist(st.shapeDist, st.shapeDist, st.shapeDist, lastST, totalCum); ok {
+				idx, _ := locateOnCumDist(shapePts, targetCum)
+				return bearingAlongShape(shapePts, idx)
+			}
+		}
 	}
 
-	idx := 0
+	stopK, ok := stops[st.stopID]
+	if !ok {
+		return 0
+	}
+	for m := k + 1; m < len(stList); m++ {
+		if nextStop, okNext := stops[stList[m].stopID]; okNext && (nextStop.lat != stopK.lat || nextStop.lon != stopK.lon) {
+			return initialBearingDeg(stopK.lat, stopK.lon, nextStop.lat, nextStop.lon)
+		}
+	}
+	for m := k - 1; m >= 0; m-- {
+		if prevStop, okPrev := stops[stList[m].stopID]; okPrev && (prevStop.lat != stopK.lat || prevStop.lon != stopK.lon) {
+			return initialBearingDeg(prevStop.lat, prevStop.lon, stopK.lat, stopK.lon)
+		}
+	}
+	return 0
+}
+
+func shapeHasMonotonicDist(pts []synthShapePoint) bool {
+	if len(pts) < 2 || !pts[0].hasDist || !pts[len(pts)-1].hasDist {
+		return false
+	}
+	if pts[len(pts)-1].dist <= pts[0].dist {
+		return false
+	}
+	for i := 1; i < len(pts); i++ {
+		if !pts[i].hasDist || pts[i].dist < pts[i-1].dist {
+			return false
+		}
+	}
+	return true
+}
+
+func locateOnShapeDist(pts []synthShapePoint, targetDist float64) (idx int, frac float64) {
 	for i := range len(pts) - 1 {
-		if targetDist <= pts[i+1].cumDist {
-			idx = i
+		idx = i
+		if targetDist <= pts[i+1].dist {
 			break
 		}
-		idx = i
 	}
+	segSpan := pts[idx+1].dist - pts[idx].dist
+	if segSpan > 0 {
+		frac = clamp01((targetDist - pts[idx].dist) / segSpan)
+	}
+	return idx, frac
+}
+
+func locateOnCumDist(pts []synthShapePoint, targetCum float64) (idx int, frac float64) {
+	for i := range len(pts) - 1 {
+		idx = i
+		if targetCum <= pts[i+1].cumDist {
+			break
+		}
+	}
+	segSpan := pts[idx+1].cumDist - pts[idx].cumDist
+	if segSpan > 0 {
+		frac = clamp01((targetCum - pts[idx].cumDist) / segSpan)
+	}
+	return idx, frac
+}
+
+func cumDistAtShapeDist(pts []synthShapePoint, targetDist float64) float64 {
+	idx, frac := locateOnShapeDist(pts, targetDist)
+	return pts[idx].cumDist + frac*(pts[idx+1].cumDist-pts[idx].cumDist)
+}
+
+func scaleForShapeDist(pts []synthShapePoint, nextDist float64, lastST synthStopTime) (float64, bool) {
+	maxD := pts[len(pts)-1].dist
+	if maxD <= 0 {
+		return 0, false
+	}
+	if lastST.hasDist && lastST.shapeDist > 0 {
+		ratio := lastST.shapeDist / maxD
+		if ratio >= 0.5 && ratio <= 1.5 {
+			return 1.0, true
+		}
+		return maxD / lastST.shapeDist, true
+	}
+	if nextDist <= 1.5*maxD {
+		return 1.0, true
+	}
+	return 0, false
+}
+
+func mapStopDistToCumDist(distVal, prevDist, nextDist float64, lastST synthStopTime, totalCumDist float64) (targetCum, prevCum, nextCum float64, ok bool) {
+	if totalCumDist <= 0 {
+		return 0, 0, 0, false
+	}
+	if lastST.hasDist && lastST.shapeDist > 0 {
+		refTotal := max(lastST.shapeDist, nextDist)
+		// Treat stop_times shape_dist_traveled as meters directly when consistent with
+		// cumulative Haversine shape length; otherwise scale proportionally.
+		if refTotal >= 0.5*totalCumDist && refTotal <= 1.5*totalCumDist {
+			return min(max(distVal, 0), totalCumDist),
+				min(max(prevDist, 0), totalCumDist),
+				min(max(nextDist, 0), totalCumDist),
+				true
+		}
+		scale := totalCumDist / refTotal
+		return clamp01(distVal/refTotal) * totalCumDist,
+			min(max(prevDist*scale, 0), totalCumDist),
+			min(max(nextDist*scale, 0), totalCumDist),
+			true
+	}
+	// When lastST lacks a positive shape_dist_traveled, never rescale using an
+	// intermediate stop's distance (which would teleport the vehicle to the terminus).
+	if nextDist <= 1.5*totalCumDist {
+		return min(max(distVal, 0), totalCumDist),
+			min(max(prevDist, 0), totalCumDist),
+			min(max(nextDist, 0), totalCumDist),
+			true
+	}
+	return 0, 0, 0, false
+}
+
+func bearingAlongShape(pts []synthShapePoint, idx int) float64 {
 	a := pts[idx]
 	b := pts[idx+1]
-	segDist := b.cumDist - a.cumDist
-	frac := 0.0
-	if segDist > 0 {
-		frac = clamp01((targetDist - a.cumDist) / segDist)
+	if a.lat != b.lat || a.lon != b.lon {
+		return initialBearingDeg(a.lat, a.lon, b.lat, b.lon)
 	}
+	// Scan forward for the nearest distinct shape point.
+	for j := idx + 2; j < len(pts); j++ {
+		if pts[j].lat != a.lat || pts[j].lon != a.lon {
+			return initialBearingDeg(a.lat, a.lon, pts[j].lat, pts[j].lon)
+		}
+	}
+	// Fall back to scanning backward for the incoming bearing into a.
+	for j := idx - 1; j >= 0; j-- {
+		if pts[j].lat != a.lat || pts[j].lon != a.lon {
+			return initialBearingDeg(pts[j].lat, pts[j].lon, a.lat, a.lon)
+		}
+	}
+	return 0
+}
+
+func interpolateAlongShape(
+	pts []synthShapePoint,
+	prevST, nextST, lastST synthStopTime,
+	effectiveOffset, firstDep, lastArr time.Duration,
+) (lat, lon, bearing, velocityKmh float64) {
+	totalCumDist := pts[len(pts)-1].cumDist
+	segFrac := segmentFraction(effectiveOffset, prevST.departure, nextST.arrival)
+	segSec := (nextST.arrival - prevST.departure).Seconds()
+
+	var idx int
+	var frac float64
+	var segDistMeters float64
+	var hasSegDist bool
+	var located bool
+
+	if prevST.hasDist && nextST.hasDist && nextST.shapeDist >= prevST.shapeDist {
+		if shapeHasMonotonicDist(pts) {
+			if scale, ok := scaleForShapeDist(pts, nextST.shapeDist, lastST); ok {
+				minD := pts[0].dist
+				maxD := pts[len(pts)-1].dist
+				prevD := min(max(prevST.shapeDist*scale, minD), maxD)
+				nextD := min(max(nextST.shapeDist*scale, minD), maxD)
+				distVal := min(max(prevD+segFrac*(nextD-prevD), minD), maxD)
+
+				idx, frac = locateOnShapeDist(pts, distVal)
+				startCum := cumDistAtShapeDist(pts, prevD)
+				endCum := cumDistAtShapeDist(pts, nextD)
+				segDistMeters = max(endCum-startCum, 0)
+				hasSegDist = true
+				located = true
+			}
+		}
+		if !located && totalCumDist > 0 {
+			distVal := prevST.shapeDist + segFrac*(nextST.shapeDist-prevST.shapeDist)
+			if targetCum, prevCum, nextCum, ok := mapStopDistToCumDist(distVal, prevST.shapeDist, nextST.shapeDist, lastST, totalCumDist); ok {
+				idx, frac = locateOnCumDist(pts, targetCum)
+				segDistMeters = max(nextCum-prevCum, 0)
+				hasSegDist = true
+				located = true
+			}
+		}
+	}
+
+	if !located {
+		tripFrac := segmentFraction(effectiveOffset, firstDep, lastArr)
+		targetCum := tripFrac * totalCumDist
+		idx, frac = locateOnCumDist(pts, targetCum)
+	}
+
+	a := pts[idx]
+	b := pts[idx+1]
 	lat = a.lat + frac*(b.lat-a.lat)
 	lon = a.lon + frac*(b.lon-a.lon)
-	bearing = initialBearingDeg(a.lat, a.lon, b.lat, b.lon)
+	bearing = bearingAlongShape(pts, idx)
 
-	totalSec := (lastArr - firstDep).Seconds()
-	if totalSec > 0 && totalDist > 0 {
-		velocityKmh = (totalDist / totalSec) * 3.6
+	var tripAvgVelocityKmh float64
+	if totalSec := (lastArr - firstDep).Seconds(); totalSec > 0 && totalCumDist > 0 {
+		tripAvgVelocityKmh = (totalCumDist / totalSec) * 3.6
+	}
+
+	if hasSegDist {
+		if segSec > 0 && segDistMeters > 0 {
+			velocityKmh = (segDistMeters / segSec) * 3.6
+		}
+	} else {
+		velocityKmh = tripAvgVelocityKmh
+	}
+
+	if velocityKmh > maxSynthVelocityKmh {
+		velocityKmh = min(tripAvgVelocityKmh, maxSynthVelocityKmh)
 	}
 	return lat, lon, bearing, velocityKmh
 }
@@ -481,7 +715,7 @@ func interpolateStraightLine(
 	segDist := haversineMeters(prevStop.lat, prevStop.lon, nextStop.lat, nextStop.lon)
 	segSec := (nextST.arrival - prevST.departure).Seconds()
 	if segSec > 0 && segDist > 0 {
-		velocityKmh = (segDist / segSec) * 3.6
+		velocityKmh = min((segDist/segSec)*3.6, maxSynthVelocityKmh)
 	}
 	return lat, lon, bearing, velocityKmh
 }
@@ -506,6 +740,7 @@ func haversineMeters(lat1, lon1, lat2, lon2 float64) float64 {
 	sinDLat := math.Sin(dLat / 2.0)
 	sinDLon := math.Sin(dLon / 2.0)
 	a := sinDLat*sinDLat + math.Cos(rLat1)*math.Cos(rLat2)*sinDLon*sinDLon
+	a = min(a, 1.0)
 	return 2.0 * earthRadiusMeter * math.Atan2(math.Sqrt(a), math.Sqrt(1.0-a))
 }
 
@@ -534,7 +769,7 @@ type synthGTFSData struct {
 
 func loadSynthGTFS(zipPath string, days []serviceDayWindow) (data synthGTFSData, retErr error) {
 	cleaned := filepath.Clean(zipPath)
-	f, err := os.Open(cleaned) //nolint:gosec // G304: zipPath is an explicit caller-provided GTFS archive path.
+	f, err := os.Open(cleaned)
 	if err != nil {
 		return synthGTFSData{}, fmt.Errorf("probe: open gtfs archive %q: %w", cleaned, err)
 	}
@@ -557,10 +792,21 @@ func loadSynthGTFS(zipPath string, days []serviceDayWindow) (data synthGTFSData,
 	for _, zf := range zr.File {
 		files[zf.Name] = zf
 	}
-	for _, required := range []string{"routes.txt", "trips.txt", "stops.txt", "stop_times.txt"} {
-		if _, ok := files[required]; !ok {
-			return synthGTFSData{}, fmt.Errorf("probe: gtfs archive missing required file %q", required)
-		}
+	routesFile, ok := files["routes.txt"]
+	if !ok || routesFile == nil {
+		return synthGTFSData{}, errors.New(`probe: gtfs archive missing required file "routes.txt"`)
+	}
+	tripsFile, ok := files["trips.txt"]
+	if !ok || tripsFile == nil {
+		return synthGTFSData{}, errors.New(`probe: gtfs archive missing required file "trips.txt"`)
+	}
+	stopsFile, ok := files["stops.txt"]
+	if !ok || stopsFile == nil {
+		return synthGTFSData{}, errors.New(`probe: gtfs archive missing required file "stops.txt"`)
+	}
+	stopTimesFile, ok := files["stop_times.txt"]
+	if !ok || stopTimesFile == nil {
+		return synthGTFSData{}, errors.New(`probe: gtfs archive missing required file "stop_times.txt"`)
 	}
 
 	var calendarRules []synthCalendarRule
@@ -590,15 +836,15 @@ func loadSynthGTFS(zipPath string, days []serviceDayWindow) (data synthGTFSData,
 		}
 	}
 
-	data.routes, err = readSynthRoutes(files["routes.txt"])
+	data.routes, err = readSynthRoutes(routesFile)
 	if err != nil {
 		return synthGTFSData{}, err
 	}
-	data.trips, err = readSynthTrips(files["trips.txt"], data.hasCalendar, activeServiceUnion)
+	data.trips, err = readSynthTrips(tripsFile, data.hasCalendar, activeServiceUnion)
 	if err != nil {
 		return synthGTFSData{}, err
 	}
-	data.stops, err = readSynthStops(files["stops.txt"])
+	data.stops, err = readSynthStops(stopsFile)
 	if err != nil {
 		return synthGTFSData{}, err
 	}
@@ -610,16 +856,27 @@ func loadSynthGTFS(zipPath string, days []serviceDayWindow) (data synthGTFSData,
 	if len(activeTripIDs) == 0 {
 		data.stopTimesByTrip = make(map[string][]synthStopTime)
 	} else {
-		data.stopTimesByTrip, err = readSynthStopTimes(files["stop_times.txt"], activeTripIDs)
+		data.stopTimesByTrip, err = readSynthStopTimes(stopTimesFile, activeTripIDs)
 		if err != nil {
 			return synthGTFSData{}, err
 		}
 	}
 
 	if shapesFile, ok := files["shapes.txt"]; ok {
-		data.shapes, err = readSynthShapes(shapesFile)
-		if err != nil {
-			return synthGTFSData{}, err
+		activeShapeIDs := make(map[string]struct{})
+		for _, trip := range data.trips {
+			if trip.shapeID == "" {
+				continue
+			}
+			if len(data.stopTimesByTrip[trip.tripID]) >= 2 {
+				activeShapeIDs[trip.shapeID] = struct{}{}
+			}
+		}
+		if len(activeShapeIDs) > 0 {
+			data.shapes, err = readSynthShapes(shapesFile, activeShapeIDs)
+			if err != nil {
+				return synthGTFSData{}, err
+			}
 		}
 	}
 	return data, nil
@@ -755,15 +1012,29 @@ func readSynthStops(f *zip.File) (map[string]synthStop, error) {
 		if stopID == "" {
 			continue
 		}
-		lat, latErr := strconv.ParseFloat(strings.TrimSpace(fieldAt(rec, latIdx)), 64)
+		latRaw := strings.TrimSpace(fieldAt(rec, latIdx))
+		lonRaw := strings.TrimSpace(fieldAt(rec, lonIdx))
+		if latRaw == "" || lonRaw == "" {
+			// GTFS location_type=3/4 nodes and boarding areas legitimately omit coordinates.
+			continue
+		}
+		lat, latErr := parseFiniteFloat(latRaw)
 		if latErr != nil {
 			closeIgnore(closer)
 			return nil, fmt.Errorf("probe: invalid stop_lat for %q: %w", stopID, latErr)
 		}
-		lon, lonErr := strconv.ParseFloat(strings.TrimSpace(fieldAt(rec, lonIdx)), 64)
+		if math.Abs(lat) > 90 {
+			closeIgnore(closer)
+			return nil, fmt.Errorf("probe: invalid stop_lat for %q: out of range %v", stopID, lat)
+		}
+		lon, lonErr := parseFiniteFloat(lonRaw)
 		if lonErr != nil {
 			closeIgnore(closer)
 			return nil, fmt.Errorf("probe: invalid stop_lon for %q: %w", stopID, lonErr)
+		}
+		if math.Abs(lon) > 180 {
+			closeIgnore(closer)
+			return nil, fmt.Errorf("probe: invalid stop_lon for %q: out of range %v", stopID, lon)
 		}
 		out[stopID] = synthStop{
 			stopID:   stopID,
@@ -847,7 +1118,7 @@ func readSynthStopTimes(f *zip.File, activeTripIDs map[string]struct{}) (map[str
 		var dist float64
 		var hasDist bool
 		if distRaw := strings.TrimSpace(fieldAt(rec, distIdx)); distRaw != "" {
-			if d, dErr := strconv.ParseFloat(distRaw, 64); dErr == nil {
+			if d, dErr := parseFiniteFloat(distRaw); dErr == nil && d >= 0 {
 				dist = d
 				hasDist = true
 			}
@@ -874,7 +1145,7 @@ func readSynthStopTimes(f *zip.File, activeTripIDs map[string]struct{}) (map[str
 	return out, nil
 }
 
-func readSynthShapes(f *zip.File) (map[string][]synthShapePoint, error) {
+func readSynthShapes(f *zip.File, activeShapeIDs map[string]struct{}) (map[string][]synthShapePoint, error) {
 	cr, cols, closer, err := openBOMStrippedZipCSV(f)
 	if err != nil {
 		return nil, err
@@ -889,7 +1160,7 @@ func readSynthShapes(f *zip.File) (map[string][]synthShapePoint, error) {
 	}
 	distIdx := optionalCol(cols, "shape_dist_traveled")
 
-	out := make(map[string][]synthShapePoint)
+	out := make(map[string][]synthShapePoint, len(activeShapeIDs))
 	for {
 		rec, readErr := cr.Read()
 		if errors.Is(readErr, io.EOF) {
@@ -903,15 +1174,26 @@ func readSynthShapes(f *zip.File) (map[string][]synthShapePoint, error) {
 		if shapeID == "" {
 			continue
 		}
-		lat, latErr := strconv.ParseFloat(strings.TrimSpace(fieldAt(rec, latIdx)), 64)
+		if _, needed := activeShapeIDs[shapeID]; !needed {
+			continue
+		}
+		lat, latErr := parseFiniteFloat(fieldAt(rec, latIdx))
 		if latErr != nil {
 			closeIgnore(closer)
 			return nil, fmt.Errorf("probe: invalid shape_pt_lat for %q: %w", shapeID, latErr)
 		}
-		lon, lonErr := strconv.ParseFloat(strings.TrimSpace(fieldAt(rec, lonIdx)), 64)
+		if math.Abs(lat) > 90 {
+			closeIgnore(closer)
+			return nil, fmt.Errorf("probe: invalid shape_pt_lat for %q: out of range %v", shapeID, lat)
+		}
+		lon, lonErr := parseFiniteFloat(fieldAt(rec, lonIdx))
 		if lonErr != nil {
 			closeIgnore(closer)
 			return nil, fmt.Errorf("probe: invalid shape_pt_lon for %q: %w", shapeID, lonErr)
+		}
+		if math.Abs(lon) > 180 {
+			closeIgnore(closer)
+			return nil, fmt.Errorf("probe: invalid shape_pt_lon for %q: out of range %v", shapeID, lon)
 		}
 		seq, seqErr := strconv.Atoi(strings.TrimSpace(fieldAt(rec, seqIdx)))
 		if seqErr != nil {
@@ -922,7 +1204,7 @@ func readSynthShapes(f *zip.File) (map[string][]synthShapePoint, error) {
 		var dist float64
 		var hasDist bool
 		if distRaw := strings.TrimSpace(fieldAt(rec, distIdx)); distRaw != "" {
-			if d, dErr := strconv.ParseFloat(distRaw, 64); dErr == nil {
+			if d, dErr := parseFiniteFloat(distRaw); dErr == nil && d >= 0 {
 				dist = d
 				hasDist = true
 			}
@@ -1040,6 +1322,18 @@ func readSynthCalendarDates(f *zip.File) (map[string]map[string]string, error) {
 		return nil, fmt.Errorf("probe: close calendar_dates.txt: %w", closeErr)
 	}
 	return out, nil
+}
+
+func parseFiniteFloat(raw string) (float64, error) {
+	trimmed := strings.TrimSpace(raw)
+	v, err := strconv.ParseFloat(trimmed, 64)
+	if err != nil {
+		return 0, err
+	}
+	if math.IsNaN(v) || math.IsInf(v, 0) {
+		return 0, fmt.Errorf("non-finite float %q", trimmed)
+	}
+	return v, nil
 }
 
 func parseGTFSTime(raw string) (time.Duration, error) {

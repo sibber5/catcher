@@ -18,30 +18,62 @@ import (
 const (
 	jsonGetTransportName = "json_get"
 	jsonAPIPathSuffix    = "/2.8/json"
+
+	// DefaultDetailLevelParam is the default query parameter name used for
+	// SIRI-SM JSON GET detail level ("normal").
+	DefaultDetailLevelParam = "StopVisitDetailLevel"
 )
+
+// JSONGetConfig configures a MOT SIRI-SM v2.8 HTTPS GET JSON transport.
+type JSONGetConfig struct {
+	Client           *http.Client
+	BaseURL          string
+	APIKey           string
+	DetailLevelParam string
+}
 
 // JSONGetTransport fetches MOT SIRI-SM v2.8 responses via HTTPS GET JSON.
 type JSONGetTransport struct {
-	client   *http.Client
-	endpoint *url.URL
-	apiKey   string
+	client           *http.Client
+	endpoint         *url.URL
+	apiKey           string
+	detailLevelParam string
 }
 
-var _ SiriTransport = (*JSONGetTransport)(nil)
+var _ Transport = (*JSONGetTransport)(nil)
 
 // NewJSONGetTransport normalizes baseURL to end with /2.8/json and returns a
-// transport using the caller-supplied HTTP client.
+// transport using the caller-supplied HTTP client and DefaultDetailLevelParam.
 func NewJSONGetTransport(client *http.Client, baseURL, apiKey string) (*JSONGetTransport, error) {
-	if client == nil {
+	return NewJSONGetTransportWithConfig(JSONGetConfig{
+		Client:  client,
+		BaseURL: baseURL,
+		APIKey:  apiKey,
+	})
+}
+
+// NewJSONGetTransportWithConfig normalizes cfg.BaseURL to end with /2.8/json
+// and returns a transport configured with cfg.DetailLevelParam (defaulting to
+// DefaultDetailLevelParam when empty).
+func NewJSONGetTransportWithConfig(cfg JSONGetConfig) (*JSONGetTransport, error) {
+	if cfg.Client == nil {
 		return nil, errors.New("siri json_get: http client must not be nil")
 	}
-	u, err := validateHTTPURL(baseURL, "baseURL")
+	u, err := validateHTTPURL(cfg.BaseURL, "baseURL")
 	if err != nil {
 		return nil, err
 	}
-	key := strings.TrimSpace(apiKey)
+	key := strings.TrimSpace(cfg.APIKey)
 	if key == "" {
 		return nil, errors.New("siri json_get: apiKey must not be empty")
+	}
+
+	detailParam := strings.TrimSpace(cfg.DetailLevelParam)
+	if detailParam == "" {
+		detailParam = DefaultDetailLevelParam
+	}
+	if err := validateDetailLevelParam(detailParam); err != nil {
+		return nil, err
 	}
 
 	trimmedPath := strings.TrimRight(u.Path, "/")
@@ -55,10 +87,53 @@ func NewJSONGetTransport(client *http.Client, baseURL, apiKey string) (*JSONGetT
 	u.RawFragment = ""
 
 	return &JSONGetTransport{
-		client:   client,
-		endpoint: u,
-		apiKey:   key,
+		client:           cfg.Client,
+		endpoint:         u,
+		apiKey:           key,
+		detailLevelParam: detailParam,
 	}, nil
+}
+
+func isASCIIIdentifier(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := range len(s) {
+		c := s[i]
+		isAlpha := (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')
+		isDigit := c >= '0' && c <= '9'
+		if i == 0 {
+			if !isAlpha {
+				return false
+			}
+			continue
+		}
+		if !isAlpha && !isDigit && c != '_' {
+			return false
+		}
+	}
+	return true
+}
+
+func validateDetailLevelParam(param string) error {
+	if !isASCIIIdentifier(param) {
+		return fmt.Errorf("siri json_get: invalid DetailLevelParam %q: must be an ASCII identifier matching ^[A-Za-z][A-Za-z0-9_]*$", param)
+	}
+	switch strings.ToLower(param) {
+	case "key",
+		"monitoringref",
+		"lineref",
+		"operatorref",
+		"directionref",
+		"destinationref",
+		"previewinterval",
+		"starttime",
+		"maximumstopvisits",
+		"maximumstopvisitsperline",
+		"minimumstopvisitsperline":
+		return fmt.Errorf("siri json_get: invalid DetailLevelParam %q: conflicts with reserved or forbidden SIRI query parameter", param)
+	}
+	return nil
 }
 
 // Name returns the transport identifier.
@@ -86,7 +161,7 @@ func (t *JSONGetTransport) fetch(ctx context.Context, monitoringRef string) (Str
 	q := url.Values{}
 	q.Set("Key", t.apiKey)
 	q.Set("MonitoringRef", monitoringRef)
-	q.Set("StopVisitDetailLevel", stopVisitDetailNormal)
+	q.Set(t.detailLevelParam, stopVisitDetailNormal)
 	u.RawQuery = q.Encode()
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
@@ -104,7 +179,7 @@ func (t *JSONGetTransport) fetch(ctx context.Context, monitoringRef string) (Str
 	if resp.StatusCode != http.StatusOK {
 		drainErr := drainErrorBody(resp.Body)
 		closeErr := resp.Body.Close()
-		return StreamResponse{}, formatNonOKError(jsonGetTransportName, resp.StatusCode, drainErr, closeErr, t.apiKey)
+		return StreamResponse{}, formatNonOKError(jsonGetTransportName, resp.StatusCode, "", drainErr, closeErr, t.apiKey)
 	}
 
 	return StreamResponse{

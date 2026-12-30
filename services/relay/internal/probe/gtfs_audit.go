@@ -18,7 +18,10 @@ import (
 	"github.com/sibber5/catcher/services/relay/internal/netbind"
 )
 
-const defaultGTFSAttempts = 3
+const (
+	defaultGTFSAttempts   = 3
+	maxFallbackProbeBytes = 64 << 10
+)
 
 // GTFSAuditConfig configures RunGTFSAudit.
 type GTFSAuditConfig struct {
@@ -64,7 +67,8 @@ type GTFSAuditReport struct {
 // RunGTFSAudit streams the primary static GTFS zip through gtfs.Fetcher into
 // io.Discard + SHA-256 (zero disk buffering), tests conditional 304 Not Modified
 // re-checking when ETag/Last-Modified headers are returned, and checks optional
-// fallback reachability via HEAD (falling back to streamed GET on 405/501).
+// fallback reachability via HEAD (falling back to a bounded ranged GET on
+// 403/405/501).
 func RunGTFSAudit(ctx context.Context, cfg GTFSAuditConfig, primaryClient, fallbackClient *http.Client) (GTFSAuditReport, error) {
 	if ctx == nil {
 		return GTFSAuditReport{}, errors.New("probe: context must not be nil")
@@ -191,7 +195,9 @@ func auditGTFSFallback(ctx context.Context, client *http.Client, fallbackURL str
 	drainIgnore(resp.Body)
 	ignoreCloseErr(resp.Body.Close())
 
-	if resp.StatusCode != http.StatusMethodNotAllowed && resp.StatusCode != http.StatusNotImplemented {
+	if resp.StatusCode != http.StatusForbidden &&
+		resp.StatusCode != http.StatusMethodNotAllowed &&
+		resp.StatusCode != http.StatusNotImplemented {
 		report.FallbackDurationMs = elapsedMs(start)
 		report.FallbackStatusCode = resp.StatusCode
 		report.FallbackReachable = resp.StatusCode >= http.StatusOK && resp.StatusCode < http.StatusMultipleChoices
@@ -201,13 +207,14 @@ func auditGTFSFallback(ctx context.Context, client *http.Client, fallbackURL str
 		return
 	}
 
-	// Server rejected HEAD; confirm reachability with a streamed GET to io.Discard.
+	// Server rejected HEAD (403/405/501); confirm reachability with a bounded ranged GET.
 	getReq, getErr := http.NewRequestWithContext(ctx, http.MethodGet, fallbackURL, nil)
 	if getErr != nil {
 		report.FallbackDurationMs = elapsedMs(start)
 		report.FallbackError = netbind.SafeError(getErr)
 		return
 	}
+	getReq.Header.Set("Range", "bytes=0-1023")
 	getResp, getErr := client.Do(getReq)
 	if getErr != nil {
 		report.FallbackDurationMs = elapsedMs(start)
@@ -216,7 +223,7 @@ func auditGTFSFallback(ctx context.Context, client *http.Client, fallbackURL str
 	}
 	defer func() { ignoreCloseErr(getResp.Body.Close()) }()
 
-	n, copyErr := io.Copy(io.Discard, getResp.Body)
+	n, copyErr := io.Copy(io.Discard, io.LimitReader(getResp.Body, maxFallbackProbeBytes))
 	report.FallbackDurationMs = elapsedMs(start)
 	report.FallbackStatusCode = getResp.StatusCode
 	report.FallbackBytes = n

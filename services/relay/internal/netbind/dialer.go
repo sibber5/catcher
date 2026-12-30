@@ -1,6 +1,8 @@
 // Copyright Contributors to the Catcher project
 // SPDX-License-Identifier: MPL-2.0
 
+// Package netbind provides source-IP-bound HTTP clients, TLS guards, and
+// URL/error credential redaction for the Catcher relay.
 package netbind
 
 import (

@@ -14,12 +14,13 @@ import (
 
 func newWireAuditCmd(rootOpts *rootOptions) *cobra.Command {
 	var (
-		jsonURL       string
-		soapURL       string
-		apiKey        string
-		requestorRef  string
-		soapAction    string
-		httpsProbeURL string
+		jsonURL          string
+		soapURL          string
+		apiKey           string
+		requestorRef     string
+		soapAction       string
+		detailLevelParam string
+		httpsProbeURL    string
 	)
 
 	cmd := &cobra.Command{
@@ -50,9 +51,14 @@ func newWireAuditCmd(rootOpts *rootOptions) *cobra.Command {
 			}
 			defer client.CloseIdleConnections()
 
-			jsonTransport, err := siri.NewJSONGetTransport(client, jsonURL, apiKey)
+			jsonTransport, err := siri.NewJSONGetTransportWithConfig(siri.JSONGetConfig{
+				Client:           client,
+				BaseURL:          jsonURL,
+				APIKey:           apiKey,
+				DetailLevelParam: detailLevelParam,
+			})
 			if err != nil {
-				return scrubError(err, apiKey, requestorRef)
+				return newUsageError(scrubError(err, apiKey, requestorRef))
 			}
 
 			opts := probe.WireAuditOptions{
@@ -62,7 +68,7 @@ func newWireAuditCmd(rootOpts *rootOptions) *cobra.Command {
 			if soapURL != "" {
 				soapTransport, soapErr := siri.NewSOAPTransport(client, soapURL, requestorRef, soapAction)
 				if soapErr != nil {
-					return scrubError(soapErr, apiKey, requestorRef)
+					return newUsageError(scrubError(soapErr, apiKey, requestorRef))
 				}
 				opts.SOAPTransport = soapTransport
 			}
@@ -75,7 +81,7 @@ func newWireAuditCmd(rootOpts *rootOptions) *cobra.Command {
 				opts.ProbeClient = probeClient
 			}
 
-			report, err := probe.RunWireAudit(commandContext(cmd), opts)
+			report, err := probe.RunWireAudit(cmd.Context(), opts)
 			if err != nil {
 				return scrubError(err, apiKey, requestorRef)
 			}
@@ -94,6 +100,7 @@ func newWireAuditCmd(rootOpts *rootOptions) *cobra.Command {
 	flags.StringVar(&apiKey, "key", "", "MOT SIRI API key (env: CATCHER_RELAY_SIRI_KEY)")
 	flags.StringVar(&requestorRef, "requestor-ref", "", "SOAP RequestorRef (defaults to --key)")
 	flags.StringVar(&soapAction, "soap-action", "", "optional SOAPAction HTTP header value")
+	flags.StringVar(&detailLevelParam, "detail-level-param", siri.DefaultDetailLevelParam, "SIRI JSON GET detail-level query parameter name (e.g. StopVisitDetailLevel or StopMonitoringDetailLevel)")
 	flags.StringVar(&httpsProbeURL, "https-probe-url", "", "optional HTTPS endpoint URL to probe")
 
 	return cmd

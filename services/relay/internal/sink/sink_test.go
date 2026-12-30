@@ -13,7 +13,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
-	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -538,11 +537,21 @@ func TestDirSink_AtomicWriteAndBoundedRetention(t *testing.T) {
 		t.Fatalf("rail file count = %d (%v), want 1", len(railNames), railNames)
 	}
 
+	root, rootErr := os.OpenRoot(dir)
+	if rootErr != nil {
+		t.Fatalf("os.OpenRoot(%q) unexpected error: %v", dir, rootErr)
+	}
+	t.Cleanup(func() {
+		if closeErr := root.Close(); closeErr != nil {
+			t.Errorf("root.Close() unexpected error: %v", closeErr)
+		}
+	})
+
 	wantContents := [][]byte{inputs[2], inputs[3]}
 	for i, name := range siriNames {
-		data, fileErr := os.ReadFile(filepath.Join(dir, name))
+		data, fileErr := root.ReadFile(name)
 		if fileErr != nil {
-			t.Fatalf("os.ReadFile(%q) unexpected error: %v", name, fileErr)
+			t.Fatalf("root.ReadFile(%q) unexpected error: %v", name, fileErr)
 		}
 		if !bytes.Equal(data, wantContents[i]) {
 			t.Errorf("file %s content = %q, want %q", name, data, wantContents[i])

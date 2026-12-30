@@ -33,7 +33,7 @@ func (s *LatestSlot[T]) Put(item T, fetchedAt time.Time) (droppedOld bool) {
 // maxAge relative to now. If the slot is empty it returns (zero, false, false).
 // If the stored item exceeds maxAge it is discarded and (zero, false, true) is
 // returned.
-func (s *LatestSlot[T]) TakeFresh(now time.Time, maxAge time.Duration) (item T, ok bool, droppedStale bool) {
+func (s *LatestSlot[T]) TakeFresh(now time.Time, maxAge time.Duration) (item T, ok, droppedStale bool) {
 	s.mu.Lock()
 	if !s.hasItem {
 		s.mu.Unlock()

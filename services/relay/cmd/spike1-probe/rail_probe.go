@@ -35,15 +35,16 @@ const (
 
 func newRailProbeCmd(rootOpts *rootOptions) *cobra.Command {
 	var (
-		modeRaw      string
-		endpointURL  string
-		apiKey       string
-		requestorRef string
-		soapAction   string
-		gtfsZip      string
-		stopsFile    string
-		window       time.Duration
-		passes       int
+		modeRaw          string
+		endpointURL      string
+		apiKey           string
+		requestorRef     string
+		soapAction       string
+		detailLevelParam string
+		gtfsZip          string
+		stopsFile        string
+		window           time.Duration
+		passes           int
 	)
 
 	cmd := &cobra.Command{
@@ -63,11 +64,18 @@ func newRailProbeCmd(rootOpts *rootOptions) *cobra.Command {
 			if endpointURL == "" {
 				return newUsageError(errors.New("--url (or CATCHER_RELAY_SIRI_URL) is required"))
 			}
-			if apiKey == "" {
-				return newUsageError(errors.New("--key (or CATCHER_RELAY_SIRI_KEY) is required"))
-			}
-			if requestorRef == "" {
-				requestorRef = apiKey
+			switch mode {
+			case railModeJSON, railModeJSONGet:
+				if apiKey == "" {
+					return newUsageError(errors.New("--key (or CATCHER_RELAY_SIRI_KEY) is required for json/json_get mode"))
+				}
+			case railModeSOAP:
+				if requestorRef == "" {
+					requestorRef = apiKey
+				}
+				if requestorRef == "" {
+					return newUsageError(errors.New("--requestor-ref or --key (or CATCHER_RELAY_SIRI_KEY) is required for soap mode"))
+				}
 			}
 			if window <= 0 {
 				return newUsageError(fmt.Errorf("--window must be positive (got %s)", window))
@@ -87,12 +95,12 @@ func newRailProbeCmd(rootOpts *rootOptions) *cobra.Command {
 			}
 			defer client.CloseIdleConnections()
 
-			transport, err := buildRailTransport(mode, client, endpointURL, apiKey, requestorRef, soapAction)
+			transport, err := buildRailTransport(mode, client, endpointURL, apiKey, requestorRef, soapAction, detailLevelParam)
 			if err != nil {
-				return scrubError(err, apiKey, requestorRef)
+				return newUsageError(scrubError(err, apiKey, requestorRef))
 			}
 
-			report, err := probe.RunRailProbe(commandContext(cmd), transport, stations, probe.RailProbeOptions{
+			report, err := probe.RunRailProbe(cmd.Context(), transport, stations, probe.RailProbeOptions{
 				Window: window,
 				Passes: passes,
 			})
@@ -113,6 +121,7 @@ func newRailProbeCmd(rootOpts *rootOptions) *cobra.Command {
 	flags.StringVar(&apiKey, "key", "", "MOT SIRI API key (env: CATCHER_RELAY_SIRI_KEY)")
 	flags.StringVar(&requestorRef, "requestor-ref", "", "SOAP RequestorRef (defaults to --key)")
 	flags.StringVar(&soapAction, "soap-action", "", "optional SOAPAction HTTP header value")
+	flags.StringVar(&detailLevelParam, "detail-level-param", siri.DefaultDetailLevelParam, "SIRI JSON GET detail-level query parameter name (e.g. StopVisitDetailLevel or StopMonitoringDetailLevel)")
 	flags.StringVar(&gtfsZip, "gtfs-zip", "", "path to static MOT GTFS zip archive to extract rail stops")
 	flags.StringVar(&stopsFile, "stops-file", "", "path to newline-delimited rail stop codes file")
 	flags.DurationVar(&window, "window", defaultRailWindow, "stagger window per full-station pass")
@@ -139,11 +148,16 @@ func parseRailMode(raw string) (railMode, error) {
 func buildRailTransport(
 	mode railMode,
 	client *http.Client,
-	endpointURL, apiKey, requestorRef, soapAction string,
-) (siri.SiriTransport, error) {
+	endpointURL, apiKey, requestorRef, soapAction, detailLevelParam string,
+) (siri.Transport, error) {
 	switch mode {
 	case railModeJSON, railModeJSONGet:
-		return siri.NewJSONGetTransport(client, endpointURL, apiKey)
+		return siri.NewJSONGetTransportWithConfig(siri.JSONGetConfig{
+			Client:           client,
+			BaseURL:          endpointURL,
+			APIKey:           apiKey,
+			DetailLevelParam: detailLevelParam,
+		})
 	case railModeSOAP:
 		return siri.NewSOAPTransport(client, endpointURL, requestorRef, soapAction)
 	}
@@ -163,7 +177,7 @@ func loadStopsFile(rawPath string) (stations []gtfs.RailStation, retErr error) {
 		return nil, errors.New("--stops-file path must not be empty")
 	}
 
-	f, err := os.Open(cleaned) //nolint:gosec // G304: explicit operator-provided --stops-file path.
+	f, err := os.Open(cleaned)
 	if err != nil {
 		return nil, fmt.Errorf("open stops file %q: %w", cleaned, err)
 	}
@@ -175,8 +189,14 @@ func loadStopsFile(rawPath string) (stations []gtfs.RailStation, retErr error) {
 
 	seen := make(map[string]struct{})
 	scanner := bufio.NewScanner(f)
+	firstLine := true
 	for scanner.Scan() {
-		line := strings.TrimSpace(scanner.Text())
+		rawLine := scanner.Text()
+		if firstLine {
+			rawLine = strings.TrimPrefix(rawLine, "\xef\xbb\xbf")
+			firstLine = false
+		}
+		line := strings.TrimSpace(rawLine)
 		if line == "" || strings.HasPrefix(line, "#") {
 			continue
 		}

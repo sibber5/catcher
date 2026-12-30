@@ -459,7 +459,7 @@ func resolveRailStops(inline []string, filePath string) ([]string, error) {
 
 func loadRailStopsFile(rawPath string) (stops []string, retErr error) {
 	cleaned := filepath.Clean(strings.TrimSpace(rawPath))
-	f, err := os.Open(cleaned) //nolint:gosec // G304: explicit operator-configured CATCHER_RELAY_RAIL_STOPS_FILE path.
+	f, err := os.Open(cleaned)
 	if err != nil {
 		return nil, fmt.Errorf("relay: open rail stops file %q: %w", cleaned, err)
 	}

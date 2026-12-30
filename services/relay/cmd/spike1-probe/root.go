@@ -4,7 +4,6 @@
 package main
 
 import (
-	"context"
 	"crypto/x509"
 	"encoding/json"
 	"errors"
@@ -72,8 +71,7 @@ func newUsageError(err error) error {
 }
 
 func isUsageError(err error) bool {
-	var uErr *usageError
-	if errors.As(err, &uErr) {
+	if _, ok := errors.AsType[*usageError](err); ok {
 		return true
 	}
 	msg := strings.ToLower(err.Error())
@@ -226,13 +224,6 @@ func newUpstreamClientWithPlainHTTP(
 	return client, nil
 }
 
-func commandContext(cmd *cobra.Command) context.Context {
-	if ctx := cmd.Context(); ctx != nil {
-		return ctx
-	}
-	return context.Background()
-}
-
 func resolveStringFlag(cmd *cobra.Command, flagName, current, envKey string) string {
 	if cmd.Flags().Changed(flagName) {
 		return strings.TrimSpace(current)
@@ -313,8 +304,7 @@ func scrubError(err error, secrets ...string) error {
 		return nil
 	}
 	scrubbed := errors.New(scrubSecrets(netbind.SafeError(err), secrets...))
-	var uErr *usageError
-	if errors.As(err, &uErr) {
+	if _, ok := errors.AsType[*usageError](err); ok {
 		return newUsageError(scrubbed)
 	}
 	return scrubbed
@@ -345,6 +335,23 @@ func writeFileAtomic(rawPath string, data []byte) error {
 		}
 		cleanupTmp()
 		return fmt.Errorf("write temp file %q: %w", tmpPath, writeErr)
+	}
+	// Non-secret public/sanitized fixtures use 0o644 so container mounts can read them.
+	if chmodErr := tmp.Chmod(0o644); chmodErr != nil {
+		if closeErr := tmp.Close(); closeErr != nil {
+			cleanupTmp()
+			return fmt.Errorf("chmod temp file %q: %w (close: %w)", tmpPath, chmodErr, closeErr)
+		}
+		cleanupTmp()
+		return fmt.Errorf("chmod temp file %q: %w", tmpPath, chmodErr)
+	}
+	if syncErr := tmp.Sync(); syncErr != nil {
+		if closeErr := tmp.Close(); closeErr != nil {
+			cleanupTmp()
+			return fmt.Errorf("sync temp file %q: %w (close: %w)", tmpPath, syncErr, closeErr)
+		}
+		cleanupTmp()
+		return fmt.Errorf("sync temp file %q: %w", tmpPath, syncErr)
 	}
 	if closeErr := tmp.Close(); closeErr != nil {
 		cleanupTmp()

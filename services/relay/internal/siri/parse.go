@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"strconv"
 	"strings"
 	"unicode/utf8"
@@ -27,13 +28,108 @@ type Visit struct {
 	DatedVehicleJourneyRef   string
 	OriginAimedDepartureTime string
 	StopPointRef             string
+	RecordedAtTime           string
 	ExpectedArrivalTime      string
 	AimedArrivalTime         string
+	AimedDepartureTime       string
+	ExpectedDepartureTime    string
 	Lat                      float64
 	Lon                      float64
 	Bearing                  float64
 	Velocity                 float64
 	HasLocation              bool
+	HasBearing               bool
+	HasVelocity              bool
+}
+
+type oneOrMany[T any] []T
+
+func (o *oneOrMany[T]) UnmarshalJSON(data []byte) error {
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		*o = nil
+		return nil
+	}
+	if trimmed[0] == '[' {
+		var list []T
+		if err := json.Unmarshal(trimmed, &list); err != nil {
+			return err
+		}
+		*o = list
+		return nil
+	}
+	var single T
+	if err := json.Unmarshal(trimmed, &single); err != nil {
+		return err
+	}
+	*o = []T{single}
+	return nil
+}
+
+type flexString string
+
+func (s *flexString) UnmarshalJSON(data []byte) error {
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		*s = ""
+		return nil
+	}
+	if trimmed[0] == '"' {
+		var str string
+		if err := json.Unmarshal(trimmed, &str); err != nil {
+			return err
+		}
+		*s = flexString(str)
+		return nil
+	}
+	dec := json.NewDecoder(bytes.NewReader(trimmed))
+	dec.UseNumber()
+	var num json.Number
+	if err := dec.Decode(&num); err != nil {
+		return fmt.Errorf("siri: expected string or number, got %q", safeSIRIErrorText(string(trimmed)))
+	}
+	*s = flexString(num.String())
+	return nil
+}
+
+type flexBool struct {
+	val bool
+	set bool
+}
+
+func (b *flexBool) UnmarshalJSON(data []byte) error {
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		b.val = false
+		b.set = false
+		return nil
+	}
+	if trimmed[0] == '"' {
+		var s string
+		if err := json.Unmarshal(trimmed, &s); err != nil {
+			return err
+		}
+		s = strings.TrimSpace(s)
+		if s == "" {
+			b.val = false
+			b.set = false
+			return nil
+		}
+		parsed, err := strconv.ParseBool(strings.ToLower(s))
+		if err != nil {
+			return err
+		}
+		b.val = parsed
+		b.set = true
+		return nil
+	}
+	var v bool
+	if err := json.Unmarshal(trimmed, &v); err != nil {
+		return err
+	}
+	b.val = v
+	b.set = true
+	return nil
 }
 
 type flexFloat struct {
@@ -44,6 +140,8 @@ type flexFloat struct {
 func (f *flexFloat) UnmarshalJSON(data []byte) error {
 	trimmed := bytes.TrimSpace(data)
 	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		f.val = 0
+		f.set = false
 		return nil
 	}
 	if trimmed[0] == '"' {
@@ -63,6 +161,9 @@ func (f *flexFloat) UnmarshalJSON(data []byte) error {
 	if err := json.Unmarshal(trimmed, &v); err != nil {
 		return err
 	}
+	if math.IsNaN(v) || math.IsInf(v, 0) {
+		return fmt.Errorf("siri: non-finite float %v", v)
+	}
 	f.val = v
 	f.set = true
 	return nil
@@ -77,29 +178,176 @@ func parseOptionalFloat(raw string) (float64, bool, error) {
 	if err != nil {
 		return 0, false, err
 	}
+	if math.IsNaN(v) || math.IsInf(v, 0) {
+		return 0, false, fmt.Errorf("non-finite float %q", trimmed)
+	}
 	return v, true, nil
 }
 
+func isValidCoordinate(lat, lon float64) bool {
+	if math.IsNaN(lat) || math.IsInf(lat, 0) || math.IsNaN(lon) || math.IsInf(lon, 0) {
+		return false
+	}
+	if lat == 0 && lon == 0 {
+		return false
+	}
+	if math.Abs(lat) > 90 || math.Abs(lon) > 180 {
+		return false
+	}
+	return true
+}
+
+type jsonErrorDetail struct {
+	ErrorText   string `json:"ErrorText"`
+	Description string `json:"Description"`
+}
+
+func (d *jsonErrorDetail) UnmarshalJSON(data []byte) error {
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return nil
+	}
+	if trimmed[0] == '"' {
+		var s string
+		if err := json.Unmarshal(trimmed, &s); err != nil {
+			return err
+		}
+		d.ErrorText = s
+		return nil
+	}
+	type alias jsonErrorDetail
+	var obj alias
+	if err := json.Unmarshal(trimmed, &obj); err != nil {
+		return err
+	}
+	*d = jsonErrorDetail(obj)
+	return nil
+}
+
+func (d *jsonErrorDetail) text() string {
+	if d == nil {
+		return ""
+	}
+	if msg := strings.TrimSpace(d.ErrorText); msg != "" {
+		return msg
+	}
+	return strings.TrimSpace(d.Description)
+}
+
+type jsonErrorCondition struct {
+	Description                       string           `json:"Description"`
+	ErrorText                         string           `json:"ErrorText"`
+	CapabilityNotSupportedError       *jsonErrorDetail `json:"CapabilityNotSupportedError"`
+	AccessNotAllowedError             *jsonErrorDetail `json:"AccessNotAllowedError"`
+	AllowedResourceUsageExceededError *jsonErrorDetail `json:"AllowedResourceUsageExceededError"`
+	ServiceNotAvailableError          *jsonErrorDetail `json:"ServiceNotAvailableError"`
+	NoInfoForTopicError               *jsonErrorDetail `json:"NoInfoForTopicError"`
+	InvalidDataReferencesError        *jsonErrorDetail `json:"InvalidDataReferencesError"`
+	BeyondDataHorizon                 *jsonErrorDetail `json:"BeyondDataHorizon"`
+	UnknownParticipantError           *jsonErrorDetail `json:"UnknownParticipantError"`
+	OtherError                        *jsonErrorDetail `json:"OtherError"`
+}
+
+func (ec *jsonErrorCondition) typedError() (name, detailText string) {
+	if ec == nil {
+		return "", ""
+	}
+	switch {
+	case ec.CapabilityNotSupportedError != nil:
+		return "CapabilityNotSupportedError", ec.CapabilityNotSupportedError.text()
+	case ec.AccessNotAllowedError != nil:
+		return "AccessNotAllowedError", ec.AccessNotAllowedError.text()
+	case ec.AllowedResourceUsageExceededError != nil:
+		return "AllowedResourceUsageExceededError", ec.AllowedResourceUsageExceededError.text()
+	case ec.ServiceNotAvailableError != nil:
+		return "ServiceNotAvailableError", ec.ServiceNotAvailableError.text()
+	case ec.NoInfoForTopicError != nil:
+		return "NoInfoForTopicError", ec.NoInfoForTopicError.text()
+	case ec.InvalidDataReferencesError != nil:
+		return "InvalidDataReferencesError", ec.InvalidDataReferencesError.text()
+	case ec.BeyondDataHorizon != nil:
+		return "BeyondDataHorizon", ec.BeyondDataHorizon.text()
+	case ec.UnknownParticipantError != nil:
+		return "UnknownParticipantError", ec.UnknownParticipantError.text()
+	case ec.OtherError != nil:
+		return "OtherError", ec.OtherError.text()
+	default:
+		return "", ""
+	}
+}
+
+func formatTypedErrorCondition(name, detailText, outerDesc, outerErrText string) string {
+	if name != "" {
+		text := strings.TrimSpace(detailText)
+		if text == "" {
+			text = strings.TrimSpace(outerDesc)
+		}
+		if text == "" {
+			text = strings.TrimSpace(outerErrText)
+		}
+		if text != "" {
+			return safeSIRIErrorText(name + ": " + text)
+		}
+		return safeSIRIErrorText(name)
+	}
+	if msg := strings.TrimSpace(outerDesc); msg != "" {
+		return safeSIRIErrorText(msg)
+	}
+	if msg := strings.TrimSpace(outerErrText); msg != "" {
+		return safeSIRIErrorText(msg)
+	}
+	return ""
+}
+
+func jsonErrorConditionMessage(conds []jsonErrorCondition) string {
+	for i := range conds {
+		ec := &conds[i]
+		name, detailText := ec.typedError()
+		if msg := formatTypedErrorCondition(name, detailText, ec.Description, ec.ErrorText); msg != "" {
+			return msg
+		}
+	}
+	return ""
+}
+
+type jsonServiceDelivery struct {
+	Status                 flexBool                       `json:"Status"`
+	ErrorCondition         oneOrMany[jsonErrorCondition]  `json:"ErrorCondition"`
+	StopMonitoringDelivery oneOrMany[jsonStopMonDelivery] `json:"StopMonitoringDelivery"`
+}
+
+type jsonSIRIEnvelope struct {
+	ServiceDelivery *jsonServiceDelivery `json:"ServiceDelivery"`
+}
+
 type jsonSIRIDocument struct {
-	Siri struct {
-		ServiceDelivery struct {
-			StopMonitoringDelivery []struct {
-				MonitoredStopVisit []struct {
-					MonitoredVehicleJourney jsonMonitoredVehicleJourney `json:"MonitoredVehicleJourney"`
-				} `json:"MonitoredStopVisit"`
-			} `json:"StopMonitoringDelivery"`
-		} `json:"ServiceDelivery"`
-	} `json:"Siri"`
+	Siri *jsonSIRIEnvelope `json:"Siri"`
+}
+
+type jsonStopMonDelivery struct {
+	Status             flexBool                      `json:"Status"`
+	ErrorCondition     oneOrMany[jsonErrorCondition] `json:"ErrorCondition"`
+	MonitoringRef      flexString                    `json:"MonitoringRef"`
+	MonitoredStopVisit oneOrMany[jsonStopVisit]      `json:"MonitoredStopVisit"`
+}
+
+type jsonStopVisit struct {
+	RecordedAtTime          string                      `json:"RecordedAtTime"`
+	MonitoringRef           flexString                  `json:"MonitoringRef"`
+	MonitoredVehicleJourney jsonMonitoredVehicleJourney `json:"MonitoredVehicleJourney"`
 }
 
 type jsonMonitoredVehicleJourney struct {
-	LineRef                  string `json:"LineRef"`
-	OperatorRef              string `json:"OperatorRef"`
-	VehicleRef               string `json:"VehicleRef"`
-	OriginAimedDepartureTime string `json:"OriginAimedDepartureTime"`
+	LineRef                  flexString `json:"LineRef"`
+	PublishedLineName        flexString `json:"PublishedLineName"`
+	OperatorRef              flexString `json:"OperatorRef"`
+	OriginRef                flexString `json:"OriginRef"`
+	DestinationRef           flexString `json:"DestinationRef"`
+	VehicleRef               flexString `json:"VehicleRef"`
+	OriginAimedDepartureTime string     `json:"OriginAimedDepartureTime"`
 	FramedVehicleJourneyRef  struct {
-		DataFrameRef           string `json:"DataFrameRef"`
-		DatedVehicleJourneyRef string `json:"DatedVehicleJourneyRef"`
+		DataFrameRef           flexString `json:"DataFrameRef"`
+		DatedVehicleJourneyRef flexString `json:"DatedVehicleJourneyRef"`
 	} `json:"FramedVehicleJourneyRef"`
 	VehicleLocation *struct {
 		Latitude  flexFloat `json:"Latitude"`
@@ -108,9 +356,11 @@ type jsonMonitoredVehicleJourney struct {
 	Bearing       flexFloat `json:"Bearing"`
 	Velocity      flexFloat `json:"Velocity"`
 	MonitoredCall struct {
-		StopPointRef        string `json:"StopPointRef"`
-		AimedArrivalTime    string `json:"AimedArrivalTime"`
-		ExpectedArrivalTime string `json:"ExpectedArrivalTime"`
+		StopPointRef          flexString `json:"StopPointRef"`
+		AimedArrivalTime      string     `json:"AimedArrivalTime"`
+		ExpectedArrivalTime   string     `json:"ExpectedArrivalTime"`
+		AimedDepartureTime    string     `json:"AimedDepartureTime"`
+		ExpectedDepartureTime string     `json:"ExpectedDepartureTime"`
 	} `json:"MonitoredCall"`
 }
 
@@ -124,10 +374,33 @@ func ParseJSONVisits(r io.Reader) ([]Visit, error) {
 	if err := json.NewDecoder(r).Decode(&doc); err != nil {
 		return nil, fmt.Errorf("siri: decode json visits: %w", err)
 	}
+	if doc.Siri == nil || doc.Siri.ServiceDelivery == nil {
+		return nil, errors.New("siri: json response missing Siri.ServiceDelivery")
+	}
 
-	deliveries := doc.Siri.ServiceDelivery.StopMonitoringDelivery
+	sd := doc.Siri.ServiceDelivery
+	if len(sd.ErrorCondition) > 0 {
+		if msg := jsonErrorConditionMessage(sd.ErrorCondition); msg != "" {
+			return nil, fmt.Errorf("siri: json error condition: %s", msg)
+		}
+		return nil, errors.New("siri: json error condition returned")
+	}
+	if sd.Status.set && !sd.Status.val {
+		return nil, errors.New("siri: json service delivery status is false")
+	}
+
+	deliveries := sd.StopMonitoringDelivery
 	total := 0
 	for _, d := range deliveries {
+		if len(d.ErrorCondition) > 0 {
+			if msg := jsonErrorConditionMessage(d.ErrorCondition); msg != "" {
+				return nil, fmt.Errorf("siri: json error condition: %s", msg)
+			}
+			return nil, errors.New("siri: json error condition returned")
+		}
+		if d.Status.set && !d.Status.val {
+			return nil, errors.New("siri: json stop monitoring delivery status is false")
+		}
 		total += len(d.MonitoredStopVisit)
 	}
 
@@ -136,22 +409,31 @@ func ParseJSONVisits(r io.Reader) ([]Visit, error) {
 		for _, item := range d.MonitoredStopVisit {
 			mvj := item.MonitoredVehicleJourney
 			v := Visit{
-				LineRef:                  mvj.LineRef,
-				OperatorRef:              mvj.OperatorRef,
-				VehicleRef:               mvj.VehicleRef,
-				DataFrameRef:             mvj.FramedVehicleJourneyRef.DataFrameRef,
-				DatedVehicleJourneyRef:   mvj.FramedVehicleJourneyRef.DatedVehicleJourneyRef,
-				OriginAimedDepartureTime: mvj.OriginAimedDepartureTime,
-				StopPointRef:             mvj.MonitoredCall.StopPointRef,
-				ExpectedArrivalTime:      mvj.MonitoredCall.ExpectedArrivalTime,
-				AimedArrivalTime:         mvj.MonitoredCall.AimedArrivalTime,
+				LineRef:                  strings.TrimSpace(string(mvj.LineRef)),
+				OperatorRef:              strings.TrimSpace(string(mvj.OperatorRef)),
+				VehicleRef:               strings.TrimSpace(string(mvj.VehicleRef)),
+				DataFrameRef:             strings.TrimSpace(string(mvj.FramedVehicleJourneyRef.DataFrameRef)),
+				DatedVehicleJourneyRef:   strings.TrimSpace(string(mvj.FramedVehicleJourneyRef.DatedVehicleJourneyRef)),
+				OriginAimedDepartureTime: strings.TrimSpace(mvj.OriginAimedDepartureTime),
+				StopPointRef:             strings.TrimSpace(string(mvj.MonitoredCall.StopPointRef)),
+				RecordedAtTime:           strings.TrimSpace(item.RecordedAtTime),
+				ExpectedArrivalTime:      strings.TrimSpace(mvj.MonitoredCall.ExpectedArrivalTime),
+				AimedArrivalTime:         strings.TrimSpace(mvj.MonitoredCall.AimedArrivalTime),
+				AimedDepartureTime:       strings.TrimSpace(mvj.MonitoredCall.AimedDepartureTime),
+				ExpectedDepartureTime:    strings.TrimSpace(mvj.MonitoredCall.ExpectedDepartureTime),
 				Bearing:                  mvj.Bearing.val,
 				Velocity:                 mvj.Velocity.val,
+				HasBearing:               mvj.Bearing.set,
+				HasVelocity:              mvj.Velocity.set,
 			}
 			if mvj.VehicleLocation != nil && mvj.VehicleLocation.Latitude.set && mvj.VehicleLocation.Longitude.set {
-				v.Lat = mvj.VehicleLocation.Latitude.val
-				v.Lon = mvj.VehicleLocation.Longitude.val
-				v.HasLocation = true
+				lat := mvj.VehicleLocation.Latitude.val
+				lon := mvj.VehicleLocation.Longitude.val
+				if isValidCoordinate(lat, lon) {
+					v.Lat = lat
+					v.Lon = lon
+					v.HasLocation = true
+				}
 			}
 			visits = append(visits, v)
 		}
@@ -162,43 +444,119 @@ func ParseJSONVisits(r io.Reader) ([]Visit, error) {
 type xmlSOAPFault struct {
 	FaultCode   string `xml:"faultcode"`
 	FaultString string `xml:"faultstring"`
-	Reason      struct {
-		Text string `xml:"Text"`
+	Code        struct {
+		Value string `xml:"Value"`
+	} `xml:"Code"`
+	Reason struct {
+		Texts []string `xml:"Text"`
 	} `xml:"Reason"`
 }
 
-type xmlSOAPErrorCondition struct {
-	Description string `xml:"Description"`
+type xmlErrorDetail struct {
 	ErrorText   string `xml:"ErrorText"`
-	OtherError  *struct {
-		ErrorText string `xml:"ErrorText"`
-	} `xml:"OtherError"`
+	Description string `xml:"Description"`
+	CharData    string `xml:",chardata"`
+}
+
+func (d *xmlErrorDetail) text() string {
+	if d == nil {
+		return ""
+	}
+	if msg := strings.TrimSpace(d.ErrorText); msg != "" {
+		return msg
+	}
+	if msg := strings.TrimSpace(d.Description); msg != "" {
+		return msg
+	}
+	return strings.TrimSpace(d.CharData)
+}
+
+type xmlSOAPErrorCondition struct {
+	Description                       string          `xml:"Description"`
+	ErrorText                         string          `xml:"ErrorText"`
+	CapabilityNotSupportedError       *xmlErrorDetail `xml:"CapabilityNotSupportedError"`
+	AccessNotAllowedError             *xmlErrorDetail `xml:"AccessNotAllowedError"`
+	AllowedResourceUsageExceededError *xmlErrorDetail `xml:"AllowedResourceUsageExceededError"`
+	ServiceNotAvailableError          *xmlErrorDetail `xml:"ServiceNotAvailableError"`
+	NoInfoForTopicError               *xmlErrorDetail `xml:"NoInfoForTopicError"`
+	InvalidDataReferencesError        *xmlErrorDetail `xml:"InvalidDataReferencesError"`
+	BeyondDataHorizon                 *xmlErrorDetail `xml:"BeyondDataHorizon"`
+	UnknownParticipantError           *xmlErrorDetail `xml:"UnknownParticipantError"`
+	OtherError                        *xmlErrorDetail `xml:"OtherError"`
+}
+
+func (ec *xmlSOAPErrorCondition) typedError() (name, detailText string) {
+	if ec == nil {
+		return "", ""
+	}
+	switch {
+	case ec.CapabilityNotSupportedError != nil:
+		return "CapabilityNotSupportedError", ec.CapabilityNotSupportedError.text()
+	case ec.AccessNotAllowedError != nil:
+		return "AccessNotAllowedError", ec.AccessNotAllowedError.text()
+	case ec.AllowedResourceUsageExceededError != nil:
+		return "AllowedResourceUsageExceededError", ec.AllowedResourceUsageExceededError.text()
+	case ec.ServiceNotAvailableError != nil:
+		return "ServiceNotAvailableError", ec.ServiceNotAvailableError.text()
+	case ec.NoInfoForTopicError != nil:
+		return "NoInfoForTopicError", ec.NoInfoForTopicError.text()
+	case ec.InvalidDataReferencesError != nil:
+		return "InvalidDataReferencesError", ec.InvalidDataReferencesError.text()
+	case ec.BeyondDataHorizon != nil:
+		return "BeyondDataHorizon", ec.BeyondDataHorizon.text()
+	case ec.UnknownParticipantError != nil:
+		return "UnknownParticipantError", ec.UnknownParticipantError.text()
+	case ec.OtherError != nil:
+		return "OtherError", ec.OtherError.text()
+	default:
+		return "", ""
+	}
+}
+
+type xmlSOAPDelivery struct {
+	Status             string                 `xml:"Status"`
+	ErrorCondition     *xmlSOAPErrorCondition `xml:"ErrorCondition"`
+	MonitoredStopVisit []struct {
+		RecordedAtTime          string                     `xml:"RecordedAtTime"`
+		MonitoredVehicleJourney xmlMonitoredVehicleJourney `xml:"MonitoredVehicleJourney"`
+	} `xml:"MonitoredStopVisit"`
+}
+
+type xmlSOAPServiceDelivery struct {
+	Status                 string                 `xml:"Status"`
+	ErrorCondition         *xmlSOAPErrorCondition `xml:"ErrorCondition"`
+	StopMonitoringDelivery []xmlSOAPDelivery      `xml:"StopMonitoringDelivery"`
+}
+
+type xmlSOAPAnswer struct {
+	Status                 string                  `xml:"Status"`
+	ErrorCondition         *xmlSOAPErrorCondition  `xml:"ErrorCondition"`
+	StopMonitoringDelivery []xmlSOAPDelivery       `xml:"StopMonitoringDelivery"`
+	ServiceDelivery        *xmlSOAPServiceDelivery `xml:"ServiceDelivery"`
+	Siri                   *struct {
+		ServiceDelivery *xmlSOAPServiceDelivery `xml:"ServiceDelivery"`
+	} `xml:"Siri"`
+}
+
+type xmlSOAPStopMonitoringResponse struct {
+	Status         string                 `xml:"Status"`
+	ErrorCondition *xmlSOAPErrorCondition `xml:"ErrorCondition"`
+	Answer         *xmlSOAPAnswer         `xml:"Answer"`
 }
 
 type xmlSOAPResponseEnvelope struct {
 	Body struct {
-		Fault                     *xmlSOAPFault `xml:"Fault"`
-		GetStopMonitoringResponse struct {
-			Status         string                 `xml:"Status"`
-			ErrorCondition *xmlSOAPErrorCondition `xml:"ErrorCondition"`
-			Answer         struct {
-				Status                 string                 `xml:"Status"`
-				ErrorCondition         *xmlSOAPErrorCondition `xml:"ErrorCondition"`
-				StopMonitoringDelivery []struct {
-					Status             string                 `xml:"Status"`
-					ErrorCondition     *xmlSOAPErrorCondition `xml:"ErrorCondition"`
-					MonitoredStopVisit []struct {
-						MonitoredVehicleJourney xmlMonitoredVehicleJourney `xml:"MonitoredVehicleJourney"`
-					} `xml:"MonitoredStopVisit"`
-				} `xml:"StopMonitoringDelivery"`
-			} `xml:"Answer"`
-		} `xml:"GetStopMonitoringResponse"`
+		Fault                            *xmlSOAPFault                  `xml:"Fault"`
+		ErrorCondition                   *xmlSOAPErrorCondition         `xml:"ErrorCondition"`
+		ServiceDelivery                  *xmlSOAPServiceDelivery        `xml:"ServiceDelivery"`
+		GetStopMonitoringServiceResponse *xmlSOAPStopMonitoringResponse `xml:"GetStopMonitoringServiceResponse"`
+		GetStopMonitoringResponse        *xmlSOAPStopMonitoringResponse `xml:"GetStopMonitoringResponse"`
 	} `xml:"Body"`
 }
 
-func safeSOAPErrorText(raw string) string {
+func sanitizeSIRIErrorText(raw, secret string) string {
 	const maxLen = 256
-	safe := netbind.SafeError(errors.New(strings.TrimSpace(raw)))
+	safe := strings.Join(strings.Fields(redactSecret(netbind.SafeError(errors.New(strings.TrimSpace(raw))), secret)), " ")
 	if len(safe) <= maxLen {
 		return safe
 	}
@@ -209,19 +567,143 @@ func safeSOAPErrorText(raw string) string {
 	return safe[:cut]
 }
 
+func safeSIRIErrorText(raw string) string {
+	return sanitizeSIRIErrorText(raw, "")
+}
+
+func soapFaultMessage(fault *xmlSOAPFault) string {
+	if fault == nil {
+		return ""
+	}
+	code := strings.TrimSpace(fault.FaultCode)
+	if code == "" {
+		code = strings.TrimSpace(fault.Code.Value)
+	}
+	msg := strings.TrimSpace(fault.FaultString)
+	if msg == "" {
+		for _, text := range fault.Reason.Texts {
+			if trimmed := strings.TrimSpace(text); trimmed != "" {
+				msg = trimmed
+				break
+			}
+		}
+	}
+	switch {
+	case code != "" && msg != "":
+		return code + ": " + msg
+	case msg != "":
+		return msg
+	case code != "":
+		return code
+	default:
+		return ""
+	}
+}
+
 func soapErrorConditionMessage(ec *xmlSOAPErrorCondition) string {
-	if msg := strings.TrimSpace(ec.Description); msg != "" {
-		return safeSOAPErrorText(msg)
+	if ec == nil {
+		return ""
 	}
-	if msg := strings.TrimSpace(ec.ErrorText); msg != "" {
-		return safeSOAPErrorText(msg)
+	name, detailText := ec.typedError()
+	return formatTypedErrorCondition(name, detailText, ec.Description, ec.ErrorText)
+}
+
+func extractSOAPErrorDetail(payload []byte) string {
+	var doc xmlSOAPResponseEnvelope
+	if err := xml.Unmarshal(payload, &doc); err != nil {
+		return ""
 	}
-	if ec.OtherError != nil {
-		if msg := strings.TrimSpace(ec.OtherError.ErrorText); msg != "" {
-			return safeSOAPErrorText(msg)
+	if doc.Body.Fault != nil {
+		if msg := soapFaultMessage(doc.Body.Fault); msg != "" {
+			return msg
+		}
+		return "SOAP Fault returned"
+	}
+	if doc.Body.ErrorCondition != nil {
+		if msg := soapErrorConditionMessage(doc.Body.ErrorCondition); msg != "" {
+			return msg
+		}
+		return "SOAP ErrorCondition returned"
+	}
+	if sd := doc.Body.ServiceDelivery; sd != nil {
+		if msg := extractSOAPServiceDeliveryError(sd); msg != "" {
+			return msg
+		}
+	}
+	resp := doc.Body.GetStopMonitoringServiceResponse
+	if resp == nil {
+		resp = doc.Body.GetStopMonitoringResponse
+	}
+	if resp == nil {
+		return ""
+	}
+	if resp.ErrorCondition != nil {
+		if msg := soapErrorConditionMessage(resp.ErrorCondition); msg != "" {
+			return msg
+		}
+		return "SOAP ErrorCondition returned"
+	}
+	if answer := resp.Answer; answer != nil {
+		if answer.ErrorCondition != nil {
+			if msg := soapErrorConditionMessage(answer.ErrorCondition); msg != "" {
+				return msg
+			}
+			return "SOAP ErrorCondition returned"
+		}
+		for i := range answer.StopMonitoringDelivery {
+			if ec := answer.StopMonitoringDelivery[i].ErrorCondition; ec != nil {
+				if msg := soapErrorConditionMessage(ec); msg != "" {
+					return msg
+				}
+				return "SOAP ErrorCondition returned"
+			}
+		}
+		if answer.ServiceDelivery != nil {
+			if msg := extractSOAPServiceDeliveryError(answer.ServiceDelivery); msg != "" {
+				return msg
+			}
+		}
+		if answer.Siri != nil && answer.Siri.ServiceDelivery != nil {
+			if msg := extractSOAPServiceDeliveryError(answer.Siri.ServiceDelivery); msg != "" {
+				return msg
+			}
 		}
 	}
 	return ""
+}
+
+func extractSOAPServiceDeliveryError(sd *xmlSOAPServiceDelivery) string {
+	if sd == nil {
+		return ""
+	}
+	if sd.ErrorCondition != nil {
+		if msg := soapErrorConditionMessage(sd.ErrorCondition); msg != "" {
+			return msg
+		}
+		return "SOAP ErrorCondition returned"
+	}
+	for i := range sd.StopMonitoringDelivery {
+		if ec := sd.StopMonitoringDelivery[i].ErrorCondition; ec != nil {
+			if msg := soapErrorConditionMessage(ec); msg != "" {
+				return msg
+			}
+			return "SOAP ErrorCondition returned"
+		}
+	}
+	return ""
+}
+
+func checkSOAPStatusAndError(status string, ec *xmlSOAPErrorCondition, label string) error {
+	if ec != nil {
+		if msg := soapErrorConditionMessage(ec); msg != "" {
+			return fmt.Errorf("siri: soap error condition: %s", msg)
+		}
+		return errors.New("siri: soap error condition returned")
+	}
+	if strings.EqualFold(strings.TrimSpace(status), "false") {
+		return fmt.Errorf("siri: soap %s status is false", label)
+	}
+	return nil
 }
 
 type xmlMonitoredVehicleJourney struct {
@@ -240,9 +722,11 @@ type xmlMonitoredVehicleJourney struct {
 	Bearing       string `xml:"Bearing"`
 	Velocity      string `xml:"Velocity"`
 	MonitoredCall struct {
-		StopPointRef        string `xml:"StopPointRef"`
-		AimedArrivalTime    string `xml:"AimedArrivalTime"`
-		ExpectedArrivalTime string `xml:"ExpectedArrivalTime"`
+		StopPointRef          string `xml:"StopPointRef"`
+		AimedArrivalTime      string `xml:"AimedArrivalTime"`
+		ExpectedArrivalTime   string `xml:"ExpectedArrivalTime"`
+		AimedDepartureTime    string `xml:"AimedDepartureTime"`
+		ExpectedDepartureTime string `xml:"ExpectedDepartureTime"`
 	} `xml:"MonitoredCall"`
 }
 
@@ -258,49 +742,55 @@ func ParseSOAPVisits(r io.Reader) ([]Visit, error) {
 	}
 
 	if fault := doc.Body.Fault; fault != nil {
-		msg := strings.TrimSpace(fault.FaultString)
-		if msg == "" {
-			msg = strings.TrimSpace(fault.Reason.Text)
-		}
-		if msg != "" {
-			return nil, fmt.Errorf("siri: soap fault: %s", safeSOAPErrorText(msg))
+		if msg := soapFaultMessage(fault); msg != "" {
+			return nil, fmt.Errorf("siri: soap fault: %s", safeSIRIErrorText(msg))
 		}
 		return nil, errors.New("siri: soap fault returned")
 	}
 
-	resp := doc.Body.GetStopMonitoringResponse
-	if ec := resp.ErrorCondition; ec != nil {
-		if msg := soapErrorConditionMessage(ec); msg != "" {
+	if doc.Body.ErrorCondition != nil {
+		if msg := soapErrorConditionMessage(doc.Body.ErrorCondition); msg != "" {
 			return nil, fmt.Errorf("siri: soap error condition: %s", msg)
 		}
 		return nil, errors.New("siri: soap error condition returned")
 	}
-	if strings.EqualFold(strings.TrimSpace(resp.Status), "false") {
-		return nil, errors.New("siri: soap response status is false")
+
+	resp := doc.Body.GetStopMonitoringServiceResponse
+	if resp == nil {
+		resp = doc.Body.GetStopMonitoringResponse
+	}
+	if resp == nil {
+		return nil, errors.New("siri: soap response body missing GetStopMonitoringServiceResponse or GetStopMonitoringResponse")
+	}
+	if err := checkSOAPStatusAndError(resp.Status, resp.ErrorCondition, "response"); err != nil {
+		return nil, err
 	}
 
-	answer := resp.Answer
-	if ec := answer.ErrorCondition; ec != nil {
-		if msg := soapErrorConditionMessage(ec); msg != "" {
-			return nil, fmt.Errorf("siri: soap error condition: %s", msg)
+	var deliveries []xmlSOAPDelivery
+	if answer := resp.Answer; answer != nil {
+		if err := checkSOAPStatusAndError(answer.Status, answer.ErrorCondition, "answer"); err != nil {
+			return nil, err
 		}
-		return nil, errors.New("siri: soap error condition returned")
-	}
-	if strings.EqualFold(strings.TrimSpace(answer.Status), "false") {
-		return nil, errors.New("siri: soap answer status is false")
+		deliveries = append(deliveries, answer.StopMonitoringDelivery...)
+		if sd := answer.ServiceDelivery; sd != nil {
+			if err := checkSOAPStatusAndError(sd.Status, sd.ErrorCondition, "service delivery"); err != nil {
+				return nil, err
+			}
+			deliveries = append(deliveries, sd.StopMonitoringDelivery...)
+		}
+		if answer.Siri != nil && answer.Siri.ServiceDelivery != nil {
+			sd := answer.Siri.ServiceDelivery
+			if err := checkSOAPStatusAndError(sd.Status, sd.ErrorCondition, "service delivery"); err != nil {
+				return nil, err
+			}
+			deliveries = append(deliveries, sd.StopMonitoringDelivery...)
+		}
 	}
 
-	deliveries := answer.StopMonitoringDelivery
 	total := 0
 	for _, d := range deliveries {
-		if ec := d.ErrorCondition; ec != nil {
-			if msg := soapErrorConditionMessage(ec); msg != "" {
-				return nil, fmt.Errorf("siri: soap error condition: %s", msg)
-			}
-			return nil, errors.New("siri: soap error condition returned")
-		}
-		if strings.EqualFold(strings.TrimSpace(d.Status), "false") {
-			return nil, errors.New("siri: soap stop monitoring delivery status is false")
+		if err := checkSOAPStatusAndError(d.Status, d.ErrorCondition, "stop monitoring delivery"); err != nil {
+			return nil, err
 		}
 		total += len(d.MonitoredStopVisit)
 	}
@@ -309,11 +799,11 @@ func ParseSOAPVisits(r io.Reader) ([]Visit, error) {
 	for _, d := range deliveries {
 		for _, item := range d.MonitoredStopVisit {
 			mvj := item.MonitoredVehicleJourney
-			bearing, _, err := parseOptionalFloat(mvj.Bearing)
+			bearing, bearingSet, err := parseOptionalFloat(mvj.Bearing)
 			if err != nil {
 				return nil, fmt.Errorf("siri: parse soap Bearing: %w", err)
 			}
-			velocity, _, err := parseOptionalFloat(mvj.Velocity)
+			velocity, velocitySet, err := parseOptionalFloat(mvj.Velocity)
 			if err != nil {
 				return nil, fmt.Errorf("siri: parse soap Velocity: %w", err)
 			}
@@ -325,10 +815,15 @@ func ParseSOAPVisits(r io.Reader) ([]Visit, error) {
 				DatedVehicleJourneyRef:   strings.TrimSpace(mvj.FramedVehicleJourneyRef.DatedVehicleJourneyRef),
 				OriginAimedDepartureTime: strings.TrimSpace(mvj.OriginAimedDepartureTime),
 				StopPointRef:             strings.TrimSpace(mvj.MonitoredCall.StopPointRef),
+				RecordedAtTime:           strings.TrimSpace(item.RecordedAtTime),
 				ExpectedArrivalTime:      strings.TrimSpace(mvj.MonitoredCall.ExpectedArrivalTime),
 				AimedArrivalTime:         strings.TrimSpace(mvj.MonitoredCall.AimedArrivalTime),
+				AimedDepartureTime:       strings.TrimSpace(mvj.MonitoredCall.AimedDepartureTime),
+				ExpectedDepartureTime:    strings.TrimSpace(mvj.MonitoredCall.ExpectedDepartureTime),
 				Bearing:                  bearing,
 				Velocity:                 velocity,
+				HasBearing:               bearingSet,
+				HasVelocity:              velocitySet,
 			}
 			if mvj.VehicleLocation != nil {
 				lat, latSet, latErr := parseOptionalFloat(mvj.VehicleLocation.Latitude)
@@ -339,7 +834,7 @@ func ParseSOAPVisits(r io.Reader) ([]Visit, error) {
 				if lonErr != nil {
 					return nil, fmt.Errorf("siri: parse soap Longitude: %w", lonErr)
 				}
-				if latSet && lonSet {
+				if latSet && lonSet && isValidCoordinate(lat, lon) {
 					v.Lat = lat
 					v.Lon = lon
 					v.HasLocation = true

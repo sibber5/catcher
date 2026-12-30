@@ -70,8 +70,7 @@ func SafeError(err error) string {
 		return ""
 	}
 
-	var urlErr *url.Error
-	if errors.As(err, &urlErr) {
+	if urlErr, ok := errors.AsType[*url.Error](err); ok {
 		redacted := RedactURL(urlErr.URL)
 		if urlErr.Err == nil {
 			return fmt.Sprintf("%s %s", urlErr.Op, redacted)

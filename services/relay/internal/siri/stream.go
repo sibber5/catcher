@@ -125,7 +125,7 @@ func StreamPassThroughOrGzip(ctx context.Context, src io.Reader, srcEncoding str
 	hasher := sha256.New()
 	multiOut := io.MultiWriter(limitedDst, hasher)
 
-	var out io.Writer = multiOut
+	out := multiOut
 	var gz *gzip.Writer
 	if !passThrough {
 		gz, err = acquireGzipWriter(multiOut)
@@ -246,7 +246,7 @@ func OpenDecodedBody(r io.Reader, contentEncoding string, maxDecompressedBytes i
 		return nil, err
 	}
 
-	var src io.Reader = r
+	src := r
 	var gz *gzip.Reader
 	if isGzip {
 		gz, err = gzip.NewReader(r)

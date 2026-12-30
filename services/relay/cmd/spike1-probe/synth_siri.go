@@ -20,11 +20,12 @@ const (
 
 func newSynthSiriCmd(rootOpts *rootOptions) *cobra.Command {
 	var (
-		gtfsZip  string
-		rawTime  string
-		maxTrips int
-		seed     int64
-		outPath  string
+		gtfsZip   string
+		rawTime   string
+		maxTrips  int
+		seed      int64
+		jitterSec int
+		outPath   string
 	)
 
 	cmd := &cobra.Command{
@@ -39,11 +40,15 @@ func newSynthSiriCmd(rootOpts *rootOptions) *cobra.Command {
 			if maxTrips < 0 {
 				return newUsageError(fmt.Errorf("--max-trips must be non-negative (got %d)", maxTrips))
 			}
+			if jitterSec < 0 {
+				return newUsageError(fmt.Errorf("--jitter-sec must be non-negative (got %d)", jitterSec))
+			}
 
 			payload, summary, err := probe.GenerateSyntheticSIRI(gtfsZip, probe.SynthOptions{
 				TargetTime: targetTime,
 				MaxTrips:   maxTrips,
 				Seed:       seed,
+				JitterSec:  jitterSec,
 			})
 			if err != nil {
 				return err
@@ -62,6 +67,7 @@ func newSynthSiriCmd(rootOpts *rootOptions) *cobra.Command {
 	flags.StringVar(&rawTime, "time", defaultSynthTime, "RFC3339 target timestamp for vehicle interpolation")
 	flags.IntVar(&maxTrips, "max-trips", defaultSynthMaxTrips, "maximum number of active trips to emit")
 	flags.Int64Var(&seed, "seed", defaultSynthSeed, "deterministic PRNG seed")
+	flags.IntVar(&jitterSec, "jitter-sec", 0, "optional symmetric timestamp jitter (+/- seconds) applied deterministically per trip")
 	flags.StringVar(&outPath, "out", "", "output path for generated SIRI-SM JSON fixture")
 	if err := cmd.MarkFlagRequired("gtfs-zip"); err != nil {
 		panic(err)

@@ -9,6 +9,7 @@ import (
 	"encoding/xml"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"strings"
 	"time"
@@ -19,6 +20,7 @@ import (
 const (
 	soapTransportName = "soap"
 	soapEnvNamespace  = "http://schemas.xmlsoap.org/soap/envelope/"
+	siriWSNamespace   = "http://new.webservice.namespace"
 	siriNamespace     = "http://www.siri.org.uk/siri"
 	siriVersion       = "2.8"
 	soapContentType   = "text/xml; charset=utf-8"
@@ -32,7 +34,7 @@ type SOAPTransport struct {
 	soapAction   string
 }
 
-var _ SiriTransport = (*SOAPTransport)(nil)
+var _ Transport = (*SOAPTransport)(nil)
 
 type soapRequestEnvelope struct {
 	XMLName xml.Name        `xml:"soapenv:Envelope"`
@@ -41,30 +43,33 @@ type soapRequestEnvelope struct {
 }
 
 type soapRequestBody struct {
-	GetStopMonitoring soapGetStopMonitoring `xml:"GetStopMonitoring"`
+	GetStopMonitoringService soapGetStopMonitoringService `xml:"siriWS:GetStopMonitoringService"`
 }
 
-type soapGetStopMonitoring struct {
-	XMLNS              string                 `xml:"xmlns,attr"`
-	ServiceRequestInfo soapServiceRequestInfo `xml:"ServiceRequestInfo"`
-	Request            soapStopMonRequest     `xml:"Request"`
+type soapGetStopMonitoringService struct {
+	SiriWS  string                 `xml:"xmlns:siriWS,attr"`
+	Siri    string                 `xml:"xmlns:siri,attr"`
+	Request soapServiceRequestBody `xml:"Request"`
 }
 
-type soapServiceRequestInfo struct {
-	RequestTimestamp string `xml:"RequestTimestamp"`
-	RequestorRef     string `xml:"RequestorRef"`
+type soapServiceRequestBody struct {
+	RequestTimestamp      string             `xml:"siri:RequestTimestamp"`
+	RequestorRef          string             `xml:"siri:RequestorRef"`
+	MessageIdentifier     string             `xml:"siri:MessageIdentifier"`
+	StopMonitoringRequest soapStopMonRequest `xml:"siri:StopMonitoringRequest"`
 }
 
 type soapStopMonRequest struct {
 	Version                   string `xml:"version,attr"`
-	RequestTimestamp          string `xml:"RequestTimestamp"`
-	MonitoringRef             string `xml:"MonitoringRef"`
-	StopMonitoringDetailLevel string `xml:"StopMonitoringDetailLevel"`
+	RequestTimestamp          string `xml:"siri:RequestTimestamp"`
+	MessageIdentifier         string `xml:"siri:MessageIdentifier"`
+	MonitoringRef             string `xml:"siri:MonitoringRef"`
+	StopMonitoringDetailLevel string `xml:"siri:StopMonitoringDetailLevel"`
 }
 
 // NewSOAPTransport returns a SOAP 1.1 transport using the caller-supplied HTTP
-// client. soapAction is optional; when non-empty it is sent as the SOAPAction
-// header.
+// client. soapAction is optional; when empty, SOAPAction is sent as `""` per
+// SOAP 1.1 specification.
 func NewSOAPTransport(client *http.Client, endpointURL, requestorRef, soapAction string) (*SOAPTransport, error) {
 	if client == nil {
 		return nil, errors.New("siri soap: http client must not be nil")
@@ -76,6 +81,9 @@ func NewSOAPTransport(client *http.Client, endpointURL, requestorRef, soapAction
 	ref := strings.TrimSpace(requestorRef)
 	if ref == "" {
 		return nil, errors.New("siri soap: requestorRef must not be empty")
+	}
+	if strings.ContainsAny(soapAction, "\r\n") {
+		return nil, errors.New("siri soap: soapAction must not contain CR or LF")
 	}
 	return &SOAPTransport{
 		client:       client,
@@ -106,21 +114,26 @@ func (t *SOAPTransport) FetchStopMonitoring(ctx context.Context, stopCode string
 }
 
 func (t *SOAPTransport) buildRequestBody(monitoringRef string, now time.Time) ([]byte, error) {
-	ts := now.UTC().Format(time.RFC3339)
+	utcNow := now.UTC()
+	ts := utcNow.Format(time.RFC3339)
+	msgID := fmt.Sprintf("catcher-%d", utcNow.UnixNano())
 	env := soapRequestEnvelope{
 		SoapEnv: soapEnvNamespace,
 		Body: soapRequestBody{
-			GetStopMonitoring: soapGetStopMonitoring{
-				XMLNS: siriNamespace,
-				ServiceRequestInfo: soapServiceRequestInfo{
-					RequestTimestamp: ts,
-					RequestorRef:     t.requestorRef,
-				},
-				Request: soapStopMonRequest{
-					Version:                   siriVersion,
-					RequestTimestamp:          ts,
-					MonitoringRef:             monitoringRef,
-					StopMonitoringDetailLevel: stopVisitDetailNormal,
+			GetStopMonitoringService: soapGetStopMonitoringService{
+				SiriWS: siriWSNamespace,
+				Siri:   siriNamespace,
+				Request: soapServiceRequestBody{
+					RequestTimestamp:  ts,
+					RequestorRef:      t.requestorRef,
+					MessageIdentifier: msgID,
+					StopMonitoringRequest: soapStopMonRequest{
+						Version:                   siriVersion,
+						RequestTimestamp:          ts,
+						MessageIdentifier:         msgID,
+						MonitoringRef:             monitoringRef,
+						StopMonitoringDetailLevel: stopVisitDetailNormal,
+					},
 				},
 			},
 		},
@@ -148,9 +161,8 @@ func (t *SOAPTransport) fetch(ctx context.Context, monitoringRef string) (Stream
 	}
 	req.Header.Set("Content-Type", soapContentType)
 	req.Header.Set("Accept-Encoding", "gzip")
-	if t.soapAction != "" {
-		req.Header.Set("Soapaction", t.soapAction)
-	}
+	// Assign directly so Go preserves exact SOAP 1.1 "SOAPAction" wire casing.
+	req.Header["SOAPAction"] = []string{formatSOAPActionHeader(t.soapAction)}
 
 	resp, err := t.client.Do(req)
 	if err != nil {
@@ -159,9 +171,9 @@ func (t *SOAPTransport) fetch(ctx context.Context, monitoringRef string) (Stream
 	fetchedAt := time.Now().UTC()
 
 	if resp.StatusCode != http.StatusOK {
-		drainErr := drainErrorBody(resp.Body)
+		detail, drainErr := readSOAPErrorDetail(resp.Body, resp.Header.Get("Content-Encoding"), t.requestorRef)
 		closeErr := resp.Body.Close()
-		return StreamResponse{}, formatNonOKError(soapTransportName, resp.StatusCode, drainErr, closeErr, t.requestorRef)
+		return StreamResponse{}, formatNonOKError(soapTransportName, resp.StatusCode, detail, drainErr, closeErr, t.requestorRef)
 	}
 
 	return StreamResponse{
@@ -172,4 +184,45 @@ func (t *SOAPTransport) fetch(ctx context.Context, monitoringRef string) (Stream
 		FetchedAt:       fetchedAt,
 		ContentLength:   resp.ContentLength,
 	}, nil
+}
+
+func formatSOAPActionHeader(raw string) string {
+	if raw == "" {
+		return `""`
+	}
+	if len(raw) >= 2 && strings.HasPrefix(raw, `"`) && strings.HasSuffix(raw, `"`) {
+		return raw
+	}
+	return `"` + raw + `"`
+}
+
+func readSOAPErrorDetail(body io.Reader, contentEncoding, secret string) (string, error) {
+	if body == nil {
+		return "", nil
+	}
+	raw, drainErr := io.ReadAll(io.LimitReader(body, maxErrorBodyDrain))
+	if len(raw) == 0 {
+		return "", drainErr
+	}
+
+	payload := raw
+	if enc := strings.ToLower(strings.TrimSpace(contentEncoding)); enc == "gzip" || enc == "x-gzip" {
+		rc, openErr := OpenDecodedBody(bytes.NewReader(raw), enc, maxErrorBodyDrain)
+		if openErr != nil {
+			return "", drainErr
+		}
+		decoded, readErr := io.ReadAll(rc)
+		closeErr := rc.Close()
+		if len(decoded) > 0 && (readErr == nil || errors.Is(readErr, ErrPayloadTooLarge) || errors.Is(readErr, io.ErrUnexpectedEOF)) {
+			payload = decoded
+		} else if readErr != nil || closeErr != nil {
+			return "", drainErr
+		}
+	}
+
+	extracted := extractSOAPErrorDetail(payload)
+	if extracted == "" {
+		return "", drainErr
+	}
+	return sanitizeSIRIErrorText(extracted, secret), drainErr
 }

@@ -12,6 +12,7 @@ import (
 	"log/slog"
 	"os"
 	"os/signal"
+	"slices"
 	"syscall"
 	"time"
 
@@ -120,8 +121,8 @@ func run(ctx context.Context, args []string, env func(string) (string, bool), st
 func buildDependencies(cfg relay.Config) (relay.Dependencies, func(), error) {
 	var closers []func()
 	cleanup := func() {
-		for i := len(closers) - 1; i >= 0; i-- {
-			closers[i]()
+		for _, closeFn := range slices.Backward(closers) {
+			closeFn()
 		}
 	}
 

@@ -81,7 +81,7 @@ func (s *HTTPSSink) Push(ctx context.Context, p Payload) error {
 		return fmt.Errorf("sink https: unsupported feed type %q", p.FeedType)
 	}
 
-	endpoint := s.baseURL.JoinPath("internal", "ingest", string(p.FeedType)).String()
+	endpoint := s.baseURL.JoinPath("internal", "ingest", url.PathEscape(string(p.FeedType))).String()
 	req, reqErr := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, p.Body)
 	if reqErr != nil {
 		return wrapRequestError("build request", reqErr, s.bearerToken)

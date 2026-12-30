@@ -20,7 +20,7 @@ import (
 const (
 	allActiveTripsFilter  = "AllActiveTripsFilter"
 	stopVisitDetailNormal = "normal"
-	maxErrorBodyDrain     = 4 << 10
+	maxErrorBodyDrain     = 8 << 10
 	redactedToken         = "REDACTED"
 )
 
@@ -35,8 +35,8 @@ type StreamResponse struct {
 	ContentLength   int64
 }
 
-// SiriTransport fetches raw SIRI-SM response streams from an MOT endpoint.
-type SiriTransport interface {
+// Transport fetches raw SIRI-SM response streams from an MOT endpoint.
+type Transport interface {
 	Name() string
 	FetchAllActiveTrips(ctx context.Context) (StreamResponse, error)
 	FetchStopMonitoring(ctx context.Context, stopCode string) (StreamResponse, error)
@@ -70,13 +70,36 @@ func drainErrorBody(r io.Reader) error {
 	return err
 }
 
-func formatNonOKError(transportName string, statusCode int, drainErr, closeErr error, secret string) error {
-	baseErr := fmt.Errorf("siri %s: unexpected HTTP status %d", transportName, statusCode)
+// HTTPStatusError is returned when an upstream SIRI endpoint responds with an
+// unexpected HTTP status code.
+type HTTPStatusError struct {
+	Transport  string
+	StatusCode int
+	Detail     string
+}
+
+// Error returns a formatted description of the unexpected HTTP status code.
+func (e *HTTPStatusError) Error() string {
+	if e == nil {
+		return "siri: unexpected HTTP status"
+	}
+	if detail := strings.TrimSpace(e.Detail); detail != "" {
+		return fmt.Sprintf("siri %s: unexpected HTTP status %d: %s", e.Transport, e.StatusCode, detail)
+	}
+	return fmt.Sprintf("siri %s: unexpected HTTP status %d", e.Transport, e.StatusCode)
+}
+
+func formatNonOKError(transportName string, statusCode int, detail string, drainErr, closeErr error, secret string) error {
+	statusErr := &HTTPStatusError{
+		Transport:  transportName,
+		StatusCode: statusCode,
+		Detail:     detail,
+	}
 	cleanupErr := errors.Join(drainErr, closeErr)
 	if cleanupErr != nil {
-		return fmt.Errorf("%w (cleanup: %s)", baseErr, redactSecret(netbind.SafeError(cleanupErr), secret))
+		return fmt.Errorf("%w (cleanup: %s)", statusErr, redactSecret(netbind.SafeError(cleanupErr), secret))
 	}
-	return baseErr
+	return statusErr
 }
 
 func wrapRequestError(transportName, action string, err error, secret string) error {
