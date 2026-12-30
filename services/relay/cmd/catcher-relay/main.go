@@ -52,6 +52,12 @@ func run(ctx context.Context, args []string, env func(string) (string, bool), st
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
+	if fs.NArg() > 0 {
+		if _, err := fmt.Fprintf(stderr, "catcher-relay: unexpected positional arguments: %v\n", fs.Args()); err != nil {
+			return 2
+		}
+		return 2
+	}
 	if *versionFlag {
 		if _, err := fmt.Fprintln(stdout, version.Info()); err != nil {
 			return 1
@@ -147,7 +153,12 @@ func buildDependencies(cfg relay.Config) (relay.Dependencies, func(), error) {
 
 		switch cfg.SiriMode {
 		case relay.SiriModeJSONGet:
-			tr, trErr := siri.NewJSONGetTransport(siriClient, cfg.SiriURL, cfg.SiriKey)
+			tr, trErr := siri.NewJSONGetTransportWithConfig(siri.JSONGetConfig{
+				Client:           siriClient,
+				BaseURL:          cfg.SiriURL,
+				APIKey:           cfg.SiriKey,
+				DetailLevelParam: cfg.SiriDetailLevelParam,
+			})
 			if trErr != nil {
 				cleanup()
 				return relay.Dependencies{}, nil, fmt.Errorf("create siri json_get transport: %w", trErr)

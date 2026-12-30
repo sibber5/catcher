@@ -711,3 +711,77 @@ func TestAuditFeed_TracksUniqueMissingAndMetadataFields(t *testing.T) {
 		t.Errorf("unexpected fixtures[1]: %+v", fixtures[1])
 	}
 }
+
+func TestAuditFeed_ActivePeriodPrecedence(t *testing.T) {
+	t.Parallel()
+
+	raw := mustMarshalFeed(t, 1735423000, []*gtfs.FeedEntity{
+		{
+			Id: new("impact-wins"),
+			Alert: &gtfs.Alert{
+				HeaderText: &gtfs.TranslatedString{
+					Translation: []*gtfs.TranslatedString_Translation{{Text: new("אזהרת השפעה"), Language: new("he")}},
+				},
+				ImpactPeriod: []*gtfs.TimeRange{
+					{Start: proto.Uint64(100), End: proto.Uint64(200)},
+				},
+				CommunicationPeriod: []*gtfs.TimeRange{
+					{Start: proto.Uint64(300), End: proto.Uint64(400)},
+				},
+				ActivePeriod: []*gtfs.TimeRange{ //nolint:staticcheck // SA1019: verify ImpactPeriod takes precedence over deprecated active_period.
+					{Start: proto.Uint64(500), End: proto.Uint64(600)},
+				},
+			},
+		},
+		{
+			Id: new("communication-wins"),
+			Alert: &gtfs.Alert{
+				HeaderText: &gtfs.TranslatedString{
+					Translation: []*gtfs.TranslatedString_Translation{{Text: new("אזהרת תקשורת"), Language: new("he")}},
+				},
+				CommunicationPeriod: []*gtfs.TimeRange{
+					{Start: proto.Uint64(300), End: proto.Uint64(400)},
+				},
+				ActivePeriod: []*gtfs.TimeRange{ //nolint:staticcheck // SA1019: verify CommunicationPeriod takes precedence over deprecated active_period.
+					{Start: proto.Uint64(500), End: proto.Uint64(600)},
+				},
+			},
+		},
+		{
+			Id: new("active-fallback"),
+			Alert: &gtfs.Alert{
+				HeaderText: &gtfs.TranslatedString{
+					Translation: []*gtfs.TranslatedString_Translation{{Text: new("אזהרת תקופה פעילה"), Language: new("he")}},
+				},
+				ActivePeriod: []*gtfs.TimeRange{ //nolint:staticcheck // SA1019: verify fallback to deprecated active_period.
+					{Start: proto.Uint64(500), End: proto.Uint64(600)},
+				},
+			},
+		},
+	})
+
+	_, fixtures, err := alerts.AuditFeed(raw, 10)
+	if err != nil {
+		t.Fatalf("AuditFeed() error = %v", err)
+	}
+	if len(fixtures) != 3 {
+		t.Fatalf("len(fixtures) = %d, want 3", len(fixtures))
+	}
+
+	gotByID := make(map[string][][2]uint64, len(fixtures))
+	for _, f := range fixtures {
+		gotByID[f.ID] = f.ActivePeriods
+	}
+
+	wantByID := map[string][2]uint64{
+		"impact-wins":        {100, 200},
+		"communication-wins": {300, 400},
+		"active-fallback":    {500, 600},
+	}
+	for id, want := range wantByID {
+		got := gotByID[id]
+		if len(got) != 1 || got[0] != want {
+			t.Errorf("%s ActivePeriods = %v, want [%v]", id, got, want)
+		}
+	}
+}

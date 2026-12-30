@@ -131,8 +131,9 @@ func (f *Fetcher) ConsecutivePrimaryFailures() int {
 // Fetch requests the static GTFS stream from primaryURL with optional
 // conditional headers. After threshold consecutive primary failures, it
 // immediately executes a fallback GET against fallbackURL when configured.
-// When primary reached threshold via mid-stream body drops, the next Fetch
-// routes directly to fallbackURL before probing primary again for recovery.
+// When primary reached threshold via mid-stream body drops or expired request
+// deadlines, the next Fetch routes directly to fallbackURL before probing
+// primary again for recovery.
 func (f *Fetcher) Fetch(ctx context.Context, lastETag, lastModified string) (FetchResult, error) {
 	if ctx == nil {
 		return FetchResult{}, errors.New("gtfs: context must not be nil")
@@ -187,6 +188,9 @@ func (f *Fetcher) Fetch(ctx context.Context, lastETag, lastModified string) (Fet
 	f.mu.Lock()
 	f.consecutiveFailures++
 	failures := f.consecutiveFailures
+	if errors.Is(ctx.Err(), context.DeadlineExceeded) && f.fallbackURL != "" && failures >= f.threshold {
+		f.preferFallbackNext = true
+	}
 	f.mu.Unlock()
 
 	if ctx.Err() != nil {

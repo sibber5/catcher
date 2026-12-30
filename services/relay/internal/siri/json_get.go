@@ -72,7 +72,7 @@ func NewJSONGetTransportWithConfig(cfg JSONGetConfig) (*JSONGetTransport, error)
 	if detailParam == "" {
 		detailParam = DefaultDetailLevelParam
 	}
-	if err := validateDetailLevelParam(detailParam); err != nil {
+	if err := ValidateDetailLevelParam(detailParam); err != nil {
 		return nil, err
 	}
 
@@ -115,7 +115,10 @@ func isASCIIIdentifier(s string) bool {
 	return true
 }
 
-func validateDetailLevelParam(param string) error {
+// ValidateDetailLevelParam validates a SIRI-SM JSON GET detail-level query
+// parameter name, rejecting non-ASCII identifiers and reserved or forbidden
+// SIRI narrowing parameters.
+func ValidateDetailLevelParam(param string) error {
 	if !isASCIIIdentifier(param) {
 		return fmt.Errorf("siri json_get: invalid DetailLevelParam %q: must be an ASCII identifier matching ^[A-Za-z][A-Za-z0-9_]*$", param)
 	}

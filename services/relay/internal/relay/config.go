@@ -21,6 +21,7 @@ import (
 
 	"github.com/sibber5/catcher/services/relay/internal/gtfs"
 	"github.com/sibber5/catcher/services/relay/internal/netbind"
+	"github.com/sibber5/catcher/services/relay/internal/siri"
 )
 
 // SiriMode selects the upstream MOT SIRI-SM transport protocol.
@@ -97,6 +98,7 @@ type Config struct {
 	AllowAnyBind           bool
 	SiriMode               SiriMode
 	SiriSOAPAction         string
+	SiriDetailLevelParam   string
 	SiriURL                string
 	SiriKey                string
 	AllowPlainHTTP         bool
@@ -138,6 +140,7 @@ func (c Config) LogValue() slog.Value {
 		slog.Bool("allow_any_bind", c.AllowAnyBind),
 		slog.String("siri_mode", string(c.SiriMode)),
 		slog.String("siri_soap_action", c.SiriSOAPAction),
+		slog.String("siri_detail_level_param", c.SiriDetailLevelParam),
 		slog.String("siri_url", netbind.RedactURL(c.SiriURL)),
 		slog.String("siri_key", redactIfSet(c.SiriKey)),
 		slog.Bool("allow_plain_http", c.AllowPlainHTTP),
@@ -180,6 +183,7 @@ func LoadConfigFromEnv(lookup func(string) (string, bool)) (Config, error) {
 		RegionID:               envStringOrDefault(lookup, "CATCHER_RELAY_REGION_ID", DefaultRegionID),
 		BindIP:                 envString(lookup, "CATCHER_RELAY_BIND_IP"),
 		SiriSOAPAction:         envString(lookup, "CATCHER_RELAY_SIRI_SOAP_ACTION"),
+		SiriDetailLevelParam:   envStringOrDefault(lookup, "CATCHER_RELAY_SIRI_DETAIL_LEVEL_PARAM", siri.DefaultDetailLevelParam),
 		SiriURL:                envString(lookup, "CATCHER_RELAY_SIRI_URL"),
 		SiriKey:                envString(lookup, "CATCHER_RELAY_SIRI_KEY"),
 		AllowedPlainHTTPHosts:  parseCSVList(envString(lookup, "CATCHER_RELAY_ALLOWED_PLAIN_HTTP_HOST")),
@@ -284,6 +288,13 @@ func validateConfig(cfg *Config) error {
 
 	if cfg.AllowPlainHTTP && len(cfg.AllowedPlainHTTPHosts) == 0 {
 		return errors.New("relay: CATCHER_RELAY_ALLOWED_PLAIN_HTTP_HOST is required when CATCHER_RELAY_ALLOW_PLAIN_HTTP=true")
+	}
+
+	if cfg.SiriDetailLevelParam == "" {
+		cfg.SiriDetailLevelParam = siri.DefaultDetailLevelParam
+	}
+	if err := siri.ValidateDetailLevelParam(cfg.SiriDetailLevelParam); err != nil {
+		return fmt.Errorf("relay: invalid CATCHER_RELAY_SIRI_DETAIL_LEVEL_PARAM: %w", err)
 	}
 
 	if cfg.SiriURL != "" {
@@ -470,8 +481,14 @@ func loadRailStopsFile(rawPath string) (stops []string, retErr error) {
 	}()
 
 	scanner := bufio.NewScanner(f)
+	firstLine := true
 	for scanner.Scan() {
-		line := strings.TrimSpace(scanner.Text())
+		rawLine := scanner.Text()
+		if firstLine {
+			rawLine = strings.TrimPrefix(rawLine, "\xef\xbb\xbf")
+			firstLine = false
+		}
+		line := strings.TrimSpace(rawLine)
 		if line == "" || strings.HasPrefix(line, "#") {
 			continue
 		}

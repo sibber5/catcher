@@ -84,6 +84,7 @@ func TestLoadConfigFromEnv_ValidationAndSecretRedaction(t *testing.T) {
 
 	validFull := copyEnv(baseValidEnv(), map[string]string{
 		"CATCHER_RELAY_SIRI_KEY":                 siriSecret,
+		"CATCHER_RELAY_SIRI_DETAIL_LEVEL_PARAM":  "StopMonitoringDetailLevel",
 		"CATCHER_RELAY_INGEST_BEARER_TOKEN":      bearerSecret,
 		"CATCHER_RELAY_ALERTS_URL":               "https://alerts.example.test/" + alertsPathSecret + "/feed",
 		"CATCHER_RELAY_ALERTS_AUTH_HEADER_NAME":  "X-API-Key",
@@ -103,6 +104,9 @@ func TestLoadConfigFromEnv_ValidationAndSecretRedaction(t *testing.T) {
 	if len(cfg.RailStopCodes) != 2 {
 		t.Fatalf("len(RailStopCodes) = %d, want 2", len(cfg.RailStopCodes))
 	}
+	if cfg.SiriDetailLevelParam != "StopMonitoringDetailLevel" {
+		t.Fatalf("SiriDetailLevelParam = %q, want StopMonitoringDetailLevel", cfg.SiriDetailLevelParam)
+	}
 
 	var logBuf bytes.Buffer
 	logger := slog.New(slog.NewJSONHandler(&logBuf, nil))
@@ -112,6 +116,9 @@ func TestLoadConfigFromEnv_ValidationAndSecretRedaction(t *testing.T) {
 		if strings.Contains(logged, secret) {
 			t.Fatalf("logged Config leaked secret %q: %s", secret, logged)
 		}
+	}
+	if !strings.Contains(logged, `"siri_detail_level_param":"StopMonitoringDetailLevel"`) {
+		t.Fatalf("logged Config missing siri_detail_level_param: %s", logged)
 	}
 	if !strings.Contains(logged, "https://alerts.example.test/REDACTED") {
 		t.Fatalf("logged Config missing host-only redacted alerts URL: %s", logged)
@@ -209,6 +216,18 @@ func TestLoadConfigFromEnv_ValidationAndSecretRedaction(t *testing.T) {
 			},
 		},
 		{
+			name: "reserved siri detail level param",
+			overrides: map[string]string{
+				"CATCHER_RELAY_SIRI_DETAIL_LEVEL_PARAM": "LineRef",
+			},
+		},
+		{
+			name: "invalid syntax siri detail level param",
+			overrides: map[string]string{
+				"CATCHER_RELAY_SIRI_DETAIL_LEVEL_PARAM": "Bad-Param",
+			},
+		},
+		{
 			name: "invalid sink mode",
 			overrides: map[string]string{
 				"CATCHER_RELAY_SINK_MODE": "stdout",
@@ -258,9 +277,57 @@ func TestLoadConfigFromEnv_ValidationAndSecretRedaction(t *testing.T) {
 		"CATCHER_RELAY_ALLOW_ANY_BIND": "true",
 		"CATCHER_RELAY_SINK_MODE":      "discard",
 	})
-	if _, err = relay.LoadConfigFromEnv(mapLookup(allowAnyEnv)); err != nil {
+	allowAnyCfg, err := relay.LoadConfigFromEnv(mapLookup(allowAnyEnv))
+	if err != nil {
 		t.Fatalf("LoadConfigFromEnv(allowAnyBind=true) unexpected error: %v", err)
 	}
+	if allowAnyCfg.SiriDetailLevelParam != siri.DefaultDetailLevelParam {
+		t.Fatalf("default SiriDetailLevelParam = %q, want %q", allowAnyCfg.SiriDetailLevelParam, siri.DefaultDetailLevelParam)
+	}
+}
+
+func TestLoadConfigFromEnv_RailStopsFileStripsUTF8BOM(t *testing.T) {
+	t.Parallel()
+
+	t.Run("BOM before comment line", func(t *testing.T) {
+		t.Parallel()
+		stopsFile := filepath.Join(t.TempDir(), "bom_comment_stops.txt")
+		if err := os.WriteFile(stopsFile, []byte("\xef\xbb\xbf# Israel Railways stations\n3700\n680\n"), 0o600); err != nil {
+			t.Fatalf("write BOM rail stops file: %v", err)
+		}
+		env := copyEnv(baseValidEnv(), map[string]string{
+			"CATCHER_RELAY_ENABLE_RAIL_POLL": "true",
+			"CATCHER_RELAY_RAIL_STOPS_FILE":  stopsFile,
+			"CATCHER_RELAY_RAIL_WINDOW":      "10s",
+		})
+		cfg, err := relay.LoadConfigFromEnv(mapLookup(env))
+		if err != nil {
+			t.Fatalf("LoadConfigFromEnv() error = %v", err)
+		}
+		if len(cfg.RailStopCodes) != 2 || cfg.RailStopCodes[0] != "3700" || cfg.RailStopCodes[1] != "680" {
+			t.Fatalf("RailStopCodes = %q, want [3700 680]", cfg.RailStopCodes)
+		}
+	})
+
+	t.Run("BOM directly before first stop code", func(t *testing.T) {
+		t.Parallel()
+		stopsFile := filepath.Join(t.TempDir(), "bom_code_stops.txt")
+		if err := os.WriteFile(stopsFile, []byte("\xef\xbb\xbf3700\n# comment\n680\n"), 0o600); err != nil {
+			t.Fatalf("write BOM rail stops file: %v", err)
+		}
+		env := copyEnv(baseValidEnv(), map[string]string{
+			"CATCHER_RELAY_ENABLE_RAIL_POLL": "true",
+			"CATCHER_RELAY_RAIL_STOPS_FILE":  stopsFile,
+			"CATCHER_RELAY_RAIL_WINDOW":      "10s",
+		})
+		cfg, err := relay.LoadConfigFromEnv(mapLookup(env))
+		if err != nil {
+			t.Fatalf("LoadConfigFromEnv() error = %v", err)
+		}
+		if len(cfg.RailStopCodes) != 2 || cfg.RailStopCodes[0] != "3700" || cfg.RailStopCodes[1] != "680" {
+			t.Fatalf("RailStopCodes = %q, want [3700 680] without BOM prefix", cfg.RailStopCodes)
+		}
+	})
 }
 
 func TestLatestSlot_DropsOlderAndStaleOver30s(t *testing.T) {

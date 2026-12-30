@@ -527,6 +527,7 @@ func openBOMStrippedZipCSV(f *zip.File) (*csv.Reader, map[string]int, io.Closer,
 	cr := csv.NewReader(br)
 	cr.LazyQuotes = true
 	cr.FieldsPerRecord = -1
+	cr.ReuseRecord = true
 
 	header, headerErr := cr.Read()
 	if headerErr != nil {

@@ -1745,3 +1745,83 @@ func TestParseVisits_FlexFloatNullResetTopLevelBodyErrorAndWhitespaceCollapse(t 
 		}
 	})
 }
+
+func TestValidateDetailLevelParam_AndSOAPBodyServiceDelivery(t *testing.T) {
+	t.Parallel()
+
+	t.Run("ValidateDetailLevelParam accepts valid and rejects forbidden or non-ASCII", func(t *testing.T) {
+		t.Parallel()
+		for _, valid := range []string{siri.DefaultDetailLevelParam, "StopMonitoringDetailLevel", "Detail_2"} {
+			if err := siri.ValidateDetailLevelParam(valid); err != nil {
+				t.Errorf("ValidateDetailLevelParam(%q) unexpected error: %v", valid, err)
+			}
+		}
+		for _, bad := range []string{"", "Key", "MonitoringRef", "LineRef", "Bad-Name", "1Bad"} {
+			if err := siri.ValidateDetailLevelParam(bad); err == nil {
+				t.Errorf("ValidateDetailLevelParam(%q) = nil, want error", bad)
+			}
+		}
+	})
+
+	t.Run("ParseSOAPVisits parses direct Body.ServiceDelivery visits", func(t *testing.T) {
+		t.Parallel()
+		xmlBody := `<?xml version="1.0" encoding="UTF-8"?>
+<S:Envelope xmlns:S="http://schemas.xmlsoap.org/soap/envelope/">
+  <S:Body>
+    <ServiceDelivery xmlns="http://www.siri.org.uk/siri">
+      <Status>true</Status>
+      <StopMonitoringDelivery>
+        <Status>true</Status>
+        <MonitoredStopVisit>
+          <MonitoredVehicleJourney>
+            <LineRef>480</LineRef>
+            <OperatorRef>3</OperatorRef>
+            <VehicleLocation><Latitude>32.0853</Latitude><Longitude>34.7818</Longitude></VehicleLocation>
+            <MonitoredCall><StopPointRef>30001</StopPointRef></MonitoredCall>
+          </MonitoredVehicleJourney>
+        </MonitoredStopVisit>
+      </StopMonitoringDelivery>
+    </ServiceDelivery>
+  </S:Body>
+</S:Envelope>`
+		visits, err := siri.ParseSOAPVisits(strings.NewReader(xmlBody))
+		if err != nil {
+			t.Fatalf("ParseSOAPVisits(Body.ServiceDelivery) error = %v", err)
+		}
+		if len(visits) != 1 || visits[0].LineRef != "480" || !visits[0].HasLocation {
+			t.Fatalf("unexpected visits: %+v", visits)
+		}
+	})
+
+	t.Run("ParseSOAPVisits rejects Body.ServiceDelivery Status=false and multi-chunk ErrorCondition", func(t *testing.T) {
+		t.Parallel()
+		statusFalseXML := `<?xml version="1.0" encoding="UTF-8"?>
+<S:Envelope xmlns:S="http://schemas.xmlsoap.org/soap/envelope/">
+  <S:Body>
+    <ServiceDelivery><Status>false</Status></ServiceDelivery>
+  </S:Body>
+</S:Envelope>`
+		if _, err := siri.ParseSOAPVisits(strings.NewReader(statusFalseXML)); err == nil {
+			t.Fatal("expected error for Body.ServiceDelivery Status=false")
+		}
+
+		multiChunkXML := `<?xml version="1.0" encoding="UTF-8"?>
+<S:Envelope xmlns:S="http://schemas.xmlsoap.org/soap/envelope/">
+  <S:Body>
+    <ServiceDelivery>
+      <ErrorCondition>
+        <AccessNotAllowedError><ErrorText>Invalid API key</ErrorText></AccessNotAllowedError>
+        <Description>Contact MOT support</Description>
+      </ErrorCondition>
+    </ServiceDelivery>
+  </S:Body>
+</S:Envelope>`
+		_, err := siri.ParseSOAPVisits(strings.NewReader(multiChunkXML))
+		if err == nil {
+			t.Fatal("expected error for Body.ServiceDelivery ErrorCondition")
+		}
+		if !strings.Contains(err.Error(), "AccessNotAllowedError: Invalid API key: Contact MOT support") {
+			t.Errorf("err = %q, want typed error name and both text chunks", err.Error())
+		}
+	})
+}

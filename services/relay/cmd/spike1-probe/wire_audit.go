@@ -32,7 +32,11 @@ func newWireAuditCmd(rootOpts *rootOptions) *cobra.Command {
 			apiKey = resolveStringFlag(cmd, "key", apiKey, "CATCHER_RELAY_SIRI_KEY")
 			soapURL = resolveStringFlag(cmd, "soap-url", soapURL, "")
 			requestorRef = resolveStringFlag(cmd, "requestor-ref", requestorRef, "")
-			soapAction = resolveStringFlag(cmd, "soap-action", soapAction, "")
+			soapAction = resolveStringFlag(cmd, "soap-action", soapAction, "CATCHER_RELAY_SIRI_SOAP_ACTION")
+			detailLevelParam = resolveStringFlag(cmd, "detail-level-param", detailLevelParam, "CATCHER_RELAY_SIRI_DETAIL_LEVEL_PARAM")
+			if detailLevelParam == "" {
+				detailLevelParam = siri.DefaultDetailLevelParam
+			}
 			httpsProbeURL = resolveStringFlag(cmd, "https-probe-url", httpsProbeURL, "")
 
 			if jsonURL == "" {
@@ -99,8 +103,8 @@ func newWireAuditCmd(rootOpts *rootOptions) *cobra.Command {
 	flags.StringVar(&soapURL, "soap-url", "", "optional MOT SIRI-SM SOAP 1.1 endpoint URL")
 	flags.StringVar(&apiKey, "key", "", "MOT SIRI API key (env: CATCHER_RELAY_SIRI_KEY)")
 	flags.StringVar(&requestorRef, "requestor-ref", "", "SOAP RequestorRef (defaults to --key)")
-	flags.StringVar(&soapAction, "soap-action", "", "optional SOAPAction HTTP header value")
-	flags.StringVar(&detailLevelParam, "detail-level-param", siri.DefaultDetailLevelParam, "SIRI JSON GET detail-level query parameter name (e.g. StopVisitDetailLevel or StopMonitoringDetailLevel)")
+	flags.StringVar(&soapAction, "soap-action", "", "optional SOAPAction HTTP header value (env: CATCHER_RELAY_SIRI_SOAP_ACTION)")
+	flags.StringVar(&detailLevelParam, "detail-level-param", "", "SIRI JSON GET detail-level query parameter name (env: CATCHER_RELAY_SIRI_DETAIL_LEVEL_PARAM, default: StopVisitDetailLevel)")
 	flags.StringVar(&httpsProbeURL, "https-probe-url", "", "optional HTTPS endpoint URL to probe")
 
 	return cmd

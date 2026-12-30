@@ -7,7 +7,6 @@ package probe
 
 import (
 	"context"
-	"encoding/xml"
 	"errors"
 	"fmt"
 	"io"
@@ -325,158 +324,11 @@ func parseJSONVisitsWithPresence(r io.Reader) (int, FieldPresence, error) {
 }
 
 func inspectSOAPAllActiveTrips(r io.Reader) (supported bool, errMsg string) {
-	dec := xml.NewDecoder(r)
-	var (
-		inFault          bool
-		hasFault         bool
-		inFaultString    bool
-		inReason         bool
-		inReasonText     bool
-		hasReasonText    bool
-		inErrorCondition bool
-		inErrorText      bool
-		inStatus         bool
-		inVisitDepth     int
-		sawResponseElem  bool
-		faultMsg         strings.Builder
-		reasonMsg        strings.Builder
-		errorTextBuf     strings.Builder
-		errorCondChunks  []string
-		statusBuf        strings.Builder
-		hasErrorCond     bool
-		statusFalse      bool
-		visitCount       int
-	)
-
-	for {
-		tok, err := dec.Token()
-		if errors.Is(err, io.EOF) {
-			break
-		}
-		if err != nil {
-			return false, netbind.SafeError(err)
-		}
-
-		switch t := tok.(type) {
-		case xml.StartElement:
-			switch t.Name.Local {
-			case "Fault":
-				inFault = true
-				hasFault = true
-			case "GetStopMonitoringServiceResponse", "GetStopMonitoringResponse":
-				sawResponseElem = true
-			case "faultstring":
-				if inFault {
-					inFaultString = true
-				}
-			case "Reason":
-				if inFault {
-					inReason = true
-				}
-			case "Text":
-				if inReason && !hasReasonText {
-					inReasonText = true
-				}
-			case "ErrorCondition":
-				inErrorCondition = true
-				hasErrorCond = true
-			case "Description", "ErrorText":
-				if inErrorCondition {
-					inErrorText = true
-					errorTextBuf.Reset()
-				}
-			case "Status":
-				if inVisitDepth == 0 {
-					inStatus = true
-					statusBuf.Reset()
-				}
-			case "MonitoredStopVisit":
-				visitCount++
-				inVisitDepth++
-			}
-		case xml.EndElement:
-			switch t.Name.Local {
-			case "Fault":
-				inFault = false
-				inFaultString = false
-				inReason = false
-				inReasonText = false
-			case "faultstring":
-				inFaultString = false
-			case "Reason":
-				inReason = false
-				inReasonText = false
-			case "Text":
-				if inReasonText && strings.TrimSpace(reasonMsg.String()) != "" {
-					hasReasonText = true
-				}
-				inReasonText = false
-			case "ErrorCondition":
-				if inErrorText {
-					if chunk := strings.TrimSpace(errorTextBuf.String()); chunk != "" {
-						errorCondChunks = append(errorCondChunks, chunk)
-					}
-					inErrorText = false
-				}
-				inErrorCondition = false
-			case "Description", "ErrorText":
-				if inErrorText {
-					if chunk := strings.TrimSpace(errorTextBuf.String()); chunk != "" {
-						errorCondChunks = append(errorCondChunks, chunk)
-					}
-					inErrorText = false
-				}
-			case "Status":
-				if inStatus {
-					if strings.EqualFold(strings.TrimSpace(statusBuf.String()), "false") {
-						statusFalse = true
-					}
-					inStatus = false
-				}
-			case "MonitoredStopVisit":
-				if inVisitDepth > 0 {
-					inVisitDepth--
-				}
-			}
-		case xml.CharData:
-			if inFaultString {
-				faultMsg.Write(t)
-			}
-			if inReasonText {
-				reasonMsg.Write(t)
-			}
-			if inErrorText {
-				errorTextBuf.Write(t)
-			}
-			if inStatus {
-				statusBuf.Write(t)
-			}
-		}
+	visits, err := siri.ParseSOAPVisits(r)
+	if err != nil {
+		return false, truncateSafe(err.Error(), 256)
 	}
-
-	if msg := truncateSafe(strings.TrimSpace(faultMsg.String()), 256); msg != "" {
-		return false, msg
-	}
-	if msg := truncateSafe(strings.TrimSpace(reasonMsg.String()), 256); msg != "" {
-		return false, msg
-	}
-	if hasFault {
-		return false, "SOAP Fault returned"
-	}
-	if hasErrorCond {
-		msg := truncateSafe(strings.Join(errorCondChunks, ": "), 256)
-		if msg == "" {
-			msg = "SOAP ErrorCondition returned"
-		}
-		return false, msg
-	}
-	if statusFalse {
-		return false, "StopMonitoringDelivery Status=false"
-	}
-	if !sawResponseElem {
-		return false, "SOAP response body missing GetStopMonitoringServiceResponse or GetStopMonitoringResponse"
-	}
-	if visitCount == 0 {
+	if len(visits) == 0 {
 		return false, "SOAP response contained 0 MonitoredStopVisit records"
 	}
 	return true, ""

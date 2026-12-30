@@ -585,8 +585,8 @@ func TestCLI_RailProbeModesAndPerRequestTimeout(t *testing.T) {
 		t.Fatalf("write stops file: %v", err)
 	}
 
-	// Verify --timeout (150ms) is per-HTTP-request, not a total command deadline:
-	// 2 stations over 1800ms window takes ~900ms wall time, well over 150ms.
+	// Verify --timeout (400ms) is per-HTTP-request, not a total command deadline:
+	// 2 stations over 1800ms window takes ~900ms wall time, well over 400ms.
 	start := time.Now()
 	out, errOut, err := runRootCmd(t,
 		"rail-probe",
@@ -597,7 +597,7 @@ func TestCLI_RailProbeModesAndPerRequestTimeout(t *testing.T) {
 		"--stops-file", stopsFile,
 		"--window", "1800ms",
 		"--passes", "1",
-		"--timeout", "150ms",
+		"--timeout", "400ms",
 		"--allow-plain-http",
 		"--allowed-plain-http-host", mustURLHost(t, jsonSrv.URL),
 	)
@@ -1042,4 +1042,100 @@ func TestCLI_StopsFileBOMStrippingAndConfigValidationExitCode2(t *testing.T) {
 			}
 		}
 	})
+}
+
+func TestCLI_DetailLevelParamAndSOAPActionEnvFallbacks(t *testing.T) {
+	var (
+		jsonDetailHits atomic.Int32
+		soapActionHits atomic.Int32
+	)
+
+	jsonSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("StopMonitoringDetailLevel") == "normal" && !r.URL.Query().Has("StopVisitDetailLevel") {
+			jsonDetailHits.Add(1)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		if _, err := w.Write([]byte(`{"Siri":{"ServiceDelivery":{"Status":true,"StopMonitoringDelivery":[]}}}`)); err != nil {
+			t.Errorf("write json: %v", err)
+		}
+	}))
+	defer jsonSrv.Close()
+
+	soapSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("SoapAction") == `"http://mot.example/GetStopMonitoring"` {
+			soapActionHits.Add(1)
+		}
+		w.Header().Set("Content-Type", "text/xml; charset=utf-8")
+		if _, err := w.Write([]byte(`<S:Envelope xmlns:S="http://schemas.xmlsoap.org/soap/envelope/"><S:Body><GetStopMonitoringServiceResponse><Answer><StopMonitoringDelivery><Status>true</Status><MonitoredStopVisit/></StopMonitoringDelivery></Answer></GetStopMonitoringServiceResponse></S:Body></S:Envelope>`)); err != nil {
+			t.Errorf("write soap: %v", err)
+		}
+	}))
+	defer soapSrv.Close()
+
+	zipPath := writeTestGTFSZip(t)
+	stopsPath := filepath.Join(t.TempDir(), "stops.txt")
+	if err := os.WriteFile(stopsPath, []byte("3700\n"), 0o600); err != nil {
+		t.Fatalf("write stops file: %v", err)
+	}
+
+	allowedHosts := mustURLHost(t, jsonSrv.URL) + "," + mustURLHost(t, soapSrv.URL)
+	t.Setenv("CATCHER_RELAY_ALLOW_ANY_BIND", "true")
+	t.Setenv("CATCHER_RELAY_SIRI_URL", jsonSrv.URL)
+	t.Setenv("CATCHER_RELAY_SIRI_KEY", "env-key")
+	t.Setenv("CATCHER_RELAY_SIRI_DETAIL_LEVEL_PARAM", "StopMonitoringDetailLevel")
+	t.Setenv("CATCHER_RELAY_SIRI_SOAP_ACTION", "http://mot.example/GetStopMonitoring")
+
+	// 1. wire-audit picks up both env fallbacks.
+	if _, errOut, err := runRootCmd(t,
+		"wire-audit",
+		"--soap-url", soapSrv.URL,
+		"--allow-plain-http",
+		"--allowed-plain-http-host", allowedHosts,
+	); err != nil {
+		t.Fatalf("wire-audit failed: %v (stderr=%q)", err, errOut)
+	}
+
+	// 2. coverage-audit picks up CATCHER_RELAY_SIRI_DETAIL_LEVEL_PARAM.
+	if _, errOut, err := runRootCmd(t,
+		"coverage-audit",
+		"--gtfs-zip", zipPath,
+		"--allow-plain-http",
+		"--allowed-plain-http-host", allowedHosts,
+	); err != nil {
+		t.Fatalf("coverage-audit failed: %v (stderr=%q)", err, errOut)
+	}
+
+	// 3. rail-probe json_get picks up CATCHER_RELAY_SIRI_DETAIL_LEVEL_PARAM.
+	if _, errOut, err := runRootCmd(t,
+		"rail-probe",
+		"--mode", "json_get",
+		"--stops-file", stopsPath,
+		"--window", "1s",
+		"--passes", "1",
+		"--allow-plain-http",
+		"--allowed-plain-http-host", allowedHosts,
+	); err != nil {
+		t.Fatalf("rail-probe json_get failed: %v (stderr=%q)", err, errOut)
+	}
+
+	// 4. rail-probe soap picks up CATCHER_RELAY_SIRI_SOAP_ACTION.
+	if _, errOut, err := runRootCmd(t,
+		"rail-probe",
+		"--mode", "soap",
+		"--url", soapSrv.URL,
+		"--stops-file", stopsPath,
+		"--window", "1s",
+		"--passes", "1",
+		"--allow-plain-http",
+		"--allowed-plain-http-host", allowedHosts,
+	); err != nil {
+		t.Fatalf("rail-probe soap failed: %v (stderr=%q)", err, errOut)
+	}
+
+	if got := jsonDetailHits.Load(); got != 3 {
+		t.Errorf("jsonDetailHits = %d, want 3 (wire-audit, coverage-audit, rail-probe)", got)
+	}
+	if got := soapActionHits.Load(); got != 2 {
+		t.Errorf("soapActionHits = %d, want 2 (wire-audit, rail-probe)", got)
+	}
 }

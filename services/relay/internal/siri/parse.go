@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"slices"
 	"strconv"
 	"strings"
 	"unicode/utf8"
@@ -277,26 +278,22 @@ func (ec *jsonErrorCondition) typedError() (name, detailText string) {
 }
 
 func formatTypedErrorCondition(name, detailText, outerDesc, outerErrText string) string {
-	if name != "" {
-		text := strings.TrimSpace(detailText)
-		if text == "" {
-			text = strings.TrimSpace(outerDesc)
+	parts := make([]string, 0, 4)
+	addPart := func(raw string) {
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" || slices.Contains(parts, trimmed) {
+			return
 		}
-		if text == "" {
-			text = strings.TrimSpace(outerErrText)
-		}
-		if text != "" {
-			return safeSIRIErrorText(name + ": " + text)
-		}
-		return safeSIRIErrorText(name)
+		parts = append(parts, trimmed)
 	}
-	if msg := strings.TrimSpace(outerDesc); msg != "" {
-		return safeSIRIErrorText(msg)
+	addPart(name)
+	addPart(detailText)
+	addPart(outerDesc)
+	addPart(outerErrText)
+	if len(parts) == 0 {
+		return ""
 	}
-	if msg := strings.TrimSpace(outerErrText); msg != "" {
-		return safeSIRIErrorText(msg)
-	}
-	return ""
+	return safeSIRIErrorText(strings.Join(parts, ": "))
 }
 
 func jsonErrorConditionMessage(conds []jsonErrorCondition) string {
@@ -755,36 +752,49 @@ func ParseSOAPVisits(r io.Reader) ([]Visit, error) {
 		return nil, errors.New("siri: soap error condition returned")
 	}
 
+	var deliveries []xmlSOAPDelivery
+	hasResponseContainer := false
+
+	if sd := doc.Body.ServiceDelivery; sd != nil {
+		hasResponseContainer = true
+		if err := checkSOAPStatusAndError(sd.Status, sd.ErrorCondition, "service delivery"); err != nil {
+			return nil, err
+		}
+		deliveries = append(deliveries, sd.StopMonitoringDelivery...)
+	}
+
 	resp := doc.Body.GetStopMonitoringServiceResponse
 	if resp == nil {
 		resp = doc.Body.GetStopMonitoringResponse
 	}
-	if resp == nil {
-		return nil, errors.New("siri: soap response body missing GetStopMonitoringServiceResponse or GetStopMonitoringResponse")
-	}
-	if err := checkSOAPStatusAndError(resp.Status, resp.ErrorCondition, "response"); err != nil {
-		return nil, err
-	}
-
-	var deliveries []xmlSOAPDelivery
-	if answer := resp.Answer; answer != nil {
-		if err := checkSOAPStatusAndError(answer.Status, answer.ErrorCondition, "answer"); err != nil {
+	if resp != nil {
+		hasResponseContainer = true
+		if err := checkSOAPStatusAndError(resp.Status, resp.ErrorCondition, "response"); err != nil {
 			return nil, err
 		}
-		deliveries = append(deliveries, answer.StopMonitoringDelivery...)
-		if sd := answer.ServiceDelivery; sd != nil {
-			if err := checkSOAPStatusAndError(sd.Status, sd.ErrorCondition, "service delivery"); err != nil {
+		if answer := resp.Answer; answer != nil {
+			if err := checkSOAPStatusAndError(answer.Status, answer.ErrorCondition, "answer"); err != nil {
 				return nil, err
 			}
-			deliveries = append(deliveries, sd.StopMonitoringDelivery...)
-		}
-		if answer.Siri != nil && answer.Siri.ServiceDelivery != nil {
-			sd := answer.Siri.ServiceDelivery
-			if err := checkSOAPStatusAndError(sd.Status, sd.ErrorCondition, "service delivery"); err != nil {
-				return nil, err
+			deliveries = append(deliveries, answer.StopMonitoringDelivery...)
+			if sd := answer.ServiceDelivery; sd != nil {
+				if err := checkSOAPStatusAndError(sd.Status, sd.ErrorCondition, "service delivery"); err != nil {
+					return nil, err
+				}
+				deliveries = append(deliveries, sd.StopMonitoringDelivery...)
 			}
-			deliveries = append(deliveries, sd.StopMonitoringDelivery...)
+			if answer.Siri != nil && answer.Siri.ServiceDelivery != nil {
+				sd := answer.Siri.ServiceDelivery
+				if err := checkSOAPStatusAndError(sd.Status, sd.ErrorCondition, "service delivery"); err != nil {
+					return nil, err
+				}
+				deliveries = append(deliveries, sd.StopMonitoringDelivery...)
+			}
 		}
+	}
+
+	if !hasResponseContainer {
+		return nil, errors.New("siri: soap response body missing ServiceDelivery, GetStopMonitoringServiceResponse, or GetStopMonitoringResponse")
 	}
 
 	total := 0

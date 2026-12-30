@@ -59,7 +59,11 @@ func newRailProbeCmd(rootOpts *rootOptions) *cobra.Command {
 			endpointURL = resolveStringFlag(cmd, "url", endpointURL, "CATCHER_RELAY_SIRI_URL")
 			apiKey = resolveStringFlag(cmd, "key", apiKey, "CATCHER_RELAY_SIRI_KEY")
 			requestorRef = resolveStringFlag(cmd, "requestor-ref", requestorRef, "")
-			soapAction = resolveStringFlag(cmd, "soap-action", soapAction, "")
+			soapAction = resolveStringFlag(cmd, "soap-action", soapAction, "CATCHER_RELAY_SIRI_SOAP_ACTION")
+			detailLevelParam = resolveStringFlag(cmd, "detail-level-param", detailLevelParam, "CATCHER_RELAY_SIRI_DETAIL_LEVEL_PARAM")
+			if detailLevelParam == "" {
+				detailLevelParam = siri.DefaultDetailLevelParam
+			}
 
 			if endpointURL == "" {
 				return newUsageError(errors.New("--url (or CATCHER_RELAY_SIRI_URL) is required"))
@@ -120,8 +124,8 @@ func newRailProbeCmd(rootOpts *rootOptions) *cobra.Command {
 	flags.StringVar(&endpointURL, "url", "", "MOT SIRI-SM endpoint URL (env: CATCHER_RELAY_SIRI_URL)")
 	flags.StringVar(&apiKey, "key", "", "MOT SIRI API key (env: CATCHER_RELAY_SIRI_KEY)")
 	flags.StringVar(&requestorRef, "requestor-ref", "", "SOAP RequestorRef (defaults to --key)")
-	flags.StringVar(&soapAction, "soap-action", "", "optional SOAPAction HTTP header value")
-	flags.StringVar(&detailLevelParam, "detail-level-param", siri.DefaultDetailLevelParam, "SIRI JSON GET detail-level query parameter name (e.g. StopVisitDetailLevel or StopMonitoringDetailLevel)")
+	flags.StringVar(&soapAction, "soap-action", "", "optional SOAPAction HTTP header value (env: CATCHER_RELAY_SIRI_SOAP_ACTION)")
+	flags.StringVar(&detailLevelParam, "detail-level-param", "", "SIRI JSON GET detail-level query parameter name (env: CATCHER_RELAY_SIRI_DETAIL_LEVEL_PARAM, default: StopVisitDetailLevel)")
 	flags.StringVar(&gtfsZip, "gtfs-zip", "", "path to static MOT GTFS zip archive to extract rail stops")
 	flags.StringVar(&stopsFile, "stops-file", "", "path to newline-delimited rail stop codes file")
 	flags.DurationVar(&window, "window", defaultRailWindow, "stagger window per full-station pass")

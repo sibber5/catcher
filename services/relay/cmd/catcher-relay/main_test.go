@@ -9,7 +9,10 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"net/http/httptest"
+	"net/url"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -167,5 +170,80 @@ func TestDownstreamClientConfig_UsesFloorForResponseHeaderTimeout(t *testing.T) 
 	}
 	if gotLarge.ResponseHeaderTimeout != cfgLarge.SiriPushTimeout {
 		t.Fatalf("ResponseHeaderTimeout = %s, want %s", gotLarge.ResponseHeaderTimeout, cfgLarge.SiriPushTimeout)
+	}
+}
+
+func TestMain_RejectsUnexpectedPositionalArgs(t *testing.T) {
+	t.Parallel()
+
+	for _, args := range [][]string{
+		{"unexpected"},
+		{"--sink=discard", "extra-arg"},
+		{"--version", "extra"},
+	} {
+		var stdout, stderr bytes.Buffer
+		code := run(t.Context(), args, lookupMap(nil), &stdout, &stderr)
+		if code != 2 {
+			t.Errorf("run(%v) exit code = %d, want 2 (stderr=%q)", args, code, stderr.String())
+		}
+		if stdout.Len() != 0 {
+			t.Errorf("run(%v) stdout = %q, want empty", args, stdout.String())
+		}
+		if !strings.Contains(stderr.String(), "unexpected positional arguments") {
+			t.Errorf("run(%v) stderr = %q, want positional argument diagnostic", args, stderr.String())
+		}
+	}
+}
+
+func TestBuildDependencies_WiresSiriDetailLevelParam(t *testing.T) {
+	t.Parallel()
+
+	var sawDetailParam atomic.Bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("StopMonitoringDetailLevel") == "normal" && !r.URL.Query().Has("StopVisitDetailLevel") {
+			sawDetailParam.Store(true)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		if _, err := w.Write([]byte(`{"Siri":{"ServiceDelivery":{"StopMonitoringDelivery":[]}}}`)); err != nil {
+			t.Errorf("write response: %v", err)
+		}
+	}))
+	defer srv.Close()
+
+	u, err := url.Parse(srv.URL)
+	if err != nil {
+		t.Fatalf("parse server URL: %v", err)
+	}
+
+	cfg := relay.Config{
+		RegionID:              "il",
+		BindIP:                "127.0.0.1",
+		SiriMode:              relay.SiriModeJSONGet,
+		SiriDetailLevelParam:  "StopMonitoringDetailLevel",
+		SiriURL:               srv.URL,
+		SiriKey:               "test-siri-key",
+		AllowPlainHTTP:        true,
+		AllowedPlainHTTPHosts: []string{u.Host},
+		SinkMode:              relay.SinkModeDiscard,
+	}
+
+	deps, cleanup, err := buildDependencies(cfg)
+	if err != nil {
+		t.Fatalf("buildDependencies failed: %v", err)
+	}
+	defer cleanup()
+
+	resp, fetchErr := deps.SiriTransport.FetchAllActiveTrips(t.Context())
+	if fetchErr != nil {
+		t.Fatalf("FetchAllActiveTrips failed: %v", fetchErr)
+	}
+	_, drainErr := io.Copy(io.Discard, resp.Body)
+	closeErr := resp.Body.Close()
+	if drainErr != nil || closeErr != nil {
+		t.Fatalf("close response body: drain=%v close=%v", drainErr, closeErr)
+	}
+	if !sawDetailParam.Load() {
+		t.Fatal("expected StopMonitoringDetailLevel=normal query param from buildDependencies")
 	}
 }

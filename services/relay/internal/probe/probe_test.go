@@ -1185,9 +1185,11 @@ func TestInspectSOAPAllActiveTrips_ExtractsSOAP12ReasonText(t *testing.T) {
 	if supported {
 		t.Fatal("expected supported == false for SOAP 1.2 Fault")
 	}
-	const wantMsg = "AllActiveTrips not supported in SOAP 1.2"
-	if errMsg != wantMsg {
-		t.Fatalf("errMsg = %q, want %q", errMsg, wantMsg)
+	if !strings.Contains(errMsg, "env:Sender") || !strings.Contains(errMsg, "AllActiveTrips not supported in SOAP 1.2") {
+		t.Fatalf("errMsg = %q, want env:Sender and AllActiveTrips not supported in SOAP 1.2", errMsg)
+	}
+	if strings.Contains(errMsg, "לא נתמך") {
+		t.Fatalf("errMsg = %q, should pick first non-empty Reason Text", errMsg)
 	}
 }
 
@@ -1526,7 +1528,7 @@ func TestGenerateSyntheticSIRI_DwellShapeDistCoincidentBearingAndSpringEve(t *te
 	prevST := synthStopTime{departure: 8 * time.Hour, shapeDist: 0, hasDist: true}
 	nextST := synthStopTime{arrival: 8*time.Hour + 2*time.Minute, shapeDist: 100, hasDist: true}
 	lastST := synthStopTime{arrival: 8*time.Hour + 20*time.Minute, shapeDist: 1000, hasDist: true}
-	lat, lon, brg, vel := interpolateAlongShape(pts, prevST, nextST, lastST, 8*time.Hour+time.Minute, 8*time.Hour, 8*time.Hour+20*time.Minute)
+	lat, lon, brg, vel := interpolateAlongShape(pts, prevST, prevST, nextST, lastST, 8*time.Hour+time.Minute, 8*time.Hour, 8*time.Hour+20*time.Minute)
 	if math.Abs(lat-32.0050) > 1e-5 || math.Abs(lon-34.8000) > 1e-5 {
 		t.Errorf("monotonic shape_dist coords = (%.6f, %.6f), want (32.0050, 34.8000)", lat, lon)
 	}
@@ -1865,8 +1867,57 @@ func TestInspectSOAPAllActiveTrips_IgnoresVisitStatusAndJoinsErrorConditionChunk
 		if ok {
 			t.Fatal("expected supported == false on ErrorCondition")
 		}
-		if errMsg != "Invalid API key: Contact MOT support" {
-			t.Fatalf("errMsg = %q, want %q", errMsg, "Invalid API key: Contact MOT support")
+		if !strings.Contains(errMsg, "AccessNotAllowedError: Invalid API key: Contact MOT support") {
+			t.Fatalf("errMsg = %q, want substring %q", errMsg, "AccessNotAllowedError: Invalid API key: Contact MOT support")
+		}
+	})
+
+	t.Run("handles typed empty ErrorCondition, Body.ServiceDelivery, and zero visits", func(t *testing.T) {
+		t.Parallel()
+		typedEmpty := `<?xml version="1.0" encoding="UTF-8"?>
+<S:Envelope xmlns:S="http://schemas.xmlsoap.org/soap/envelope/">
+  <S:Body>
+    <GetStopMonitoringServiceResponse>
+      <Answer>
+        <StopMonitoringDelivery>
+          <ErrorCondition><CapabilityNotSupportedError/></ErrorCondition>
+        </StopMonitoringDelivery>
+      </Answer>
+    </GetStopMonitoringServiceResponse>
+  </S:Body>
+</S:Envelope>`
+		if ok, errMsg := inspectSOAPAllActiveTrips(strings.NewReader(typedEmpty)); ok || !strings.Contains(errMsg, "CapabilityNotSupportedError") {
+			t.Fatalf("typed empty ErrorCondition = (%v, %q), want (false, contains CapabilityNotSupportedError)", ok, errMsg)
+		}
+
+		bodySD := `<?xml version="1.0" encoding="UTF-8"?>
+<S:Envelope xmlns:S="http://schemas.xmlsoap.org/soap/envelope/">
+  <S:Body>
+    <ServiceDelivery>
+      <Status>true</Status>
+      <StopMonitoringDelivery>
+        <MonitoredStopVisit>
+          <MonitoredVehicleJourney><LineRef>101</LineRef></MonitoredVehicleJourney>
+        </MonitoredStopVisit>
+      </StopMonitoringDelivery>
+    </ServiceDelivery>
+  </S:Body>
+</S:Envelope>`
+		if ok, errMsg := inspectSOAPAllActiveTrips(strings.NewReader(bodySD)); !ok || errMsg != "" {
+			t.Fatalf("Body.ServiceDelivery = (%v, %q), want (true, \"\")", ok, errMsg)
+		}
+
+		zeroVisits := `<?xml version="1.0" encoding="UTF-8"?>
+<S:Envelope xmlns:S="http://schemas.xmlsoap.org/soap/envelope/">
+  <S:Body>
+    <ServiceDelivery>
+      <Status>true</Status>
+      <StopMonitoringDelivery><Status>true</Status></StopMonitoringDelivery>
+    </ServiceDelivery>
+  </S:Body>
+</S:Envelope>`
+		if ok, errMsg := inspectSOAPAllActiveTrips(strings.NewReader(zeroVisits)); ok || errMsg != "SOAP response contained 0 MonitoredStopVisit records" {
+			t.Fatalf("zero visits = (%v, %q), want 0-visit message", ok, errMsg)
 		}
 	})
 }
@@ -1891,7 +1942,7 @@ func TestSynthSIRI_MissingLastStopDistUnitMismatchZeroSegAndVelocityCap(t *testi
 		nextST := synthStopTime{arrival: 8*time.Hour + 2*time.Minute, shapeDist: 1000, hasDist: true}
 		lastST := synthStopTime{arrival: 8*time.Hour + 20*time.Minute, hasDist: false}
 
-		lat, lon, _, vel := interpolateAlongShape(ptsNoDist, prevST, nextST, lastST, 8*time.Hour+time.Minute, 8*time.Hour, 8*time.Hour+20*time.Minute)
+		lat, lon, _, vel := interpolateAlongShape(ptsNoDist, prevST, prevST, nextST, lastST, 8*time.Hour+time.Minute, 8*time.Hour, 8*time.Hour+20*time.Minute)
 		// Halfway along 0..1000m is 500m (~0.0045 deg north of 32.00), nowhere near terminus (32.10).
 		if lat > 32.02 || math.Abs(lon-34.80) > 1e-5 {
 			t.Fatalf("missing lastST teleported vehicle to (%.5f, %.5f), want ~32.0045, 34.80", lat, lon)
@@ -1908,7 +1959,7 @@ func TestSynthSIRI_MissingLastStopDistUnitMismatchZeroSegAndVelocityCap(t *testi
 		lastST := synthStopTime{arrival: 8*time.Hour + 20*time.Minute, hasDist: false}
 
 		// 10m into a 20m trip -> 50% of shape (~32.054), NOT clamped at terminus 32.10.
-		lat, _, _, _ := interpolateAlongShape(ptsNoDist, prevST, nextST, lastST, 8*time.Hour+10*time.Minute, 8*time.Hour, 8*time.Hour+20*time.Minute)
+		lat, _, _, _ := interpolateAlongShape(ptsNoDist, prevST, prevST, nextST, lastST, 8*time.Hour+10*time.Minute, 8*time.Hour, 8*time.Hour+20*time.Minute)
 		if lat < 32.04 || lat > 32.07 {
 			t.Fatalf("out-of-scale fallback lat = %.5f, want ~32.054 (time fraction)", lat)
 		}
@@ -1926,7 +1977,7 @@ func TestSynthSIRI_MissingLastStopDistUnitMismatchZeroSegAndVelocityCap(t *testi
 		nextST := synthStopTime{stopID: "S2", arrival: 8*time.Hour + 2*time.Minute, shapeDist: 1000, hasDist: true}
 		lastST := synthStopTime{stopID: "S3", arrival: 8*time.Hour + 20*time.Minute, shapeDist: dNorth + dEast, hasDist: true}
 
-		lat, lon, brg, vel := interpolateAlongShape(ptsKm, prevST, nextST, lastST, 8*time.Hour+time.Minute, 8*time.Hour, 8*time.Hour+20*time.Minute)
+		lat, lon, brg, vel := interpolateAlongShape(ptsKm, prevST, prevST, nextST, lastST, 8*time.Hour+time.Minute, 8*time.Hour, 8*time.Hour+20*time.Minute)
 		if lat > 32.02 || math.Abs(lon-34.80) > 1e-5 {
 			t.Fatalf("km-vs-meter mismatch piled vehicle up at (%.5f, %.5f), want ~32.0045, 34.80", lat, lon)
 		}
@@ -1950,7 +2001,7 @@ func TestSynthSIRI_MissingLastStopDistUnitMismatchZeroSegAndVelocityCap(t *testi
 		nextST := synthStopTime{arrival: 8*time.Hour + 2*time.Minute, shapeDist: 1000, hasDist: true}
 		lastST := synthStopTime{arrival: 8*time.Hour + 20*time.Minute, shapeDist: dNorth + dEast, hasDist: true}
 
-		_, _, _, vel := interpolateAlongShape(ptsNoDist, prevST, nextST, lastST, 8*time.Hour+time.Minute, 8*time.Hour, 8*time.Hour+20*time.Minute)
+		_, _, _, vel := interpolateAlongShape(ptsNoDist, prevST, prevST, nextST, lastST, 8*time.Hour+time.Minute, 8*time.Hour, 8*time.Hour+20*time.Minute)
 		if vel != 0 {
 			t.Fatalf("zero-distance segment velocity = %.2f km/h, want 0", vel)
 		}
@@ -1963,9 +2014,47 @@ func TestSynthSIRI_MissingLastStopDistUnitMismatchZeroSegAndVelocityCap(t *testi
 		nextST := synthStopTime{arrival: 8*time.Hour + 5*time.Second, shapeDist: 1000, hasDist: true}
 		lastST := synthStopTime{arrival: 8*time.Hour + 20*time.Minute, shapeDist: dNorth + dEast, hasDist: true}
 
-		_, _, _, vel := interpolateAlongShape(ptsNoDist, prevST, nextST, lastST, 8*time.Hour+2*time.Second, 8*time.Hour, 8*time.Hour+20*time.Minute)
+		_, _, _, vel := interpolateAlongShape(ptsNoDist, prevST, prevST, nextST, lastST, 8*time.Hour+2*time.Second, 8*time.Hour, 8*time.Hour+20*time.Minute)
 		if vel > maxSynthVelocityKmh || vel < 30 || vel > 45 {
 			t.Fatalf("capped velocity = %.2f km/h, want trip average (~36 km/h) <= %.0f", vel, maxSynthVelocityKmh)
+		}
+	})
+
+	t.Run("non-zero shape start distance maps stop_times linearly with realistic velocity", func(t *testing.T) {
+		t.Parallel()
+		d1 := haversineMeters(32.00, 34.80, 32.01, 34.80)
+		d2 := haversineMeters(32.01, 34.80, 32.01, 34.81)
+		ptsOffset := []synthShapePoint{
+			{lat: 32.00, lon: 34.80, seq: 1, cumDist: 0, dist: 1000, hasDist: true},
+			{lat: 32.01, lon: 34.80, seq: 2, cumDist: d1, dist: 2000, hasDist: true},
+			{lat: 32.01, lon: 34.81, seq: 3, cumDist: d1 + d2, dist: 3000, hasDist: true},
+		}
+		firstST := synthStopTime{stopID: "S1", departure: 8 * time.Hour, shapeDist: 0, hasDist: true}
+		midST := synthStopTime{stopID: "S2", arrival: 8*time.Hour + 2*time.Minute, departure: 8*time.Hour + 2*time.Minute, shapeDist: 1000, hasDist: true}
+		lastST := synthStopTime{stopID: "S3", arrival: 8*time.Hour + 4*time.Minute, shapeDist: 2000, hasDist: true}
+
+		lat, lon, brg, vel := interpolateAlongShape(ptsOffset, firstST, firstST, midST, lastST, 8*time.Hour+time.Minute, 8*time.Hour, 8*time.Hour+4*time.Minute)
+		if math.Abs(lat-32.005) > 1e-5 || math.Abs(lon-34.80) > 1e-5 {
+			t.Fatalf("offset shape midpoint = (%.6f, %.6f), want (32.005000, 34.800000)", lat, lon)
+		}
+		if brg > 5 && brg < 355 {
+			t.Errorf("bearing = %.1f, want northbound (~0°)", brg)
+		}
+		// ~1112m in 120s = ~33.4 km/h.
+		if vel < 30 || vel > 37 {
+			t.Errorf("velocity = %.1f km/h, want ~33.4 km/h", vel)
+		}
+
+		// Second segment midpoint (08:03) should be halfway along the eastward leg (32.01, 34.805).
+		lat2, lon2, brg2, vel2 := interpolateAlongShape(ptsOffset, firstST, midST, lastST, lastST, 8*time.Hour+3*time.Minute, 8*time.Hour, 8*time.Hour+4*time.Minute)
+		if math.Abs(lat2-32.01) > 1e-5 || math.Abs(lon2-34.805) > 1e-5 {
+			t.Fatalf("offset shape seg2 midpoint = (%.6f, %.6f), want (32.010000, 34.805000)", lat2, lon2)
+		}
+		if brg2 < 85 || brg2 > 95 {
+			t.Errorf("seg2 bearing = %.1f, want eastbound (~90°)", brg2)
+		}
+		if vel2 < 25 || vel2 > 32 {
+			t.Errorf("seg2 velocity = %.1f km/h, want ~28.3 km/h", vel2)
 		}
 	})
 }
@@ -2084,5 +2173,88 @@ func TestRunWireAudit_HTTPSProbeBodyDrainErrorMarksProbeNotOK(t *testing.T) {
 	}
 	if !strings.Contains(report.HTTPSProbeError, io.ErrUnexpectedEOF.Error()) {
 		t.Errorf("HTTPSProbeError = %q, want drain error", report.HTTPSProbeError)
+	}
+}
+
+func TestGenerateSyntheticSIRI_TwoPassSkipsOutOfWindowShapesBearingWrapAndNormalNight(t *testing.T) {
+	t.Parallel()
+
+	loc, err := time.LoadLocation("Asia/Jerusalem")
+	if err != nil {
+		t.Fatalf("load Asia/Jerusalem: %v", err)
+	}
+
+	// Verify bearing rounding normalization never emits "360.0".
+	if got := formatSIRIBearing(359.96); got != "0.0" {
+		t.Fatalf("formatSIRIBearing(359.96) = %q, want 0.0", got)
+	}
+	if got := formatSIRIBearing(359.94); got != "359.9" {
+		t.Fatalf("formatSIRIBearing(359.94) = %q, want 359.9", got)
+	}
+	if got := formatSIRIBearing(-0.01); got != "0.0" {
+		t.Fatalf("formatSIRIBearing(-0.01) = %q, want 0.0", got)
+	}
+
+	// T-IN-WINDOW runs 08:00-09:00 with a bearing ~359.98 deg (rounds to 360.0 -> must emit "0.0").
+	// T-OUT-OF-WINDOW is active on the SAME service day (14:00-15:00) and references SH-OUT-OF-WINDOW
+	// with invalid coordinates; 2-pass window filtering must skip loading SH-OUT-OF-WINDOW.
+	gtfsZip := writeZipFile(t, map[string][]byte{
+		"routes.txt": []byte("route_id,agency_id,route_type\nR1,3,3\n"),
+		"calendar.txt": []byte("service_id,monday,tuesday,wednesday,thursday,friday,saturday,sunday,start_date,end_date\n" +
+			"SVC-ALL,1,1,1,1,1,1,1,20260301,20260331\n"),
+		"trips.txt": []byte("route_id,service_id,trip_id,shape_id\n" +
+			"R1,SVC-ALL,T-IN-WINDOW,SH-OK\n" +
+			"R1,SVC-ALL,T-OUT-OF-WINDOW,SH-OUT-OF-WINDOW\n"),
+		"stops.txt": []byte("stop_id,stop_code,stop_lat,stop_lon\n" +
+			"S1,1001,32.000000,34.800000\n" +
+			"S2,1002,33.000000,34.799700\n"),
+		"stop_times.txt": []byte("trip_id,arrival_time,departure_time,stop_id,stop_sequence\n" +
+			"T-IN-WINDOW,08:00:00,08:00:00,S1,1\n" +
+			"T-IN-WINDOW,09:00:00,09:00:00,S2,2\n" +
+			"T-OUT-OF-WINDOW,14:00:00,14:00:00,S1,1\n" +
+			"T-OUT-OF-WINDOW,15:00:00,15:00:00,S2,2\n"),
+		"shapes.txt": []byte("shape_id,shape_pt_lat,shape_pt_lon,shape_pt_sequence\n" +
+			"SH-OK,32.000000,34.800000,1\n" +
+			"SH-OK,33.000000,34.799700,2\n" +
+			"SH-OUT-OF-WINDOW,NaN,NaN,1\n" +
+			"SH-OUT-OF-WINDOW,999.0,999.0,2\n"),
+	})
+
+	raw, summary, err := GenerateSyntheticSIRI(gtfsZip, SynthOptions{
+		TargetTime: time.Date(2026, time.March, 25, 8, 30, 0, 0, loc),
+		MaxTrips:   10,
+		Seed:       1,
+	})
+	if err != nil {
+		t.Fatalf("GenerateSyntheticSIRI() error = %v", err)
+	}
+	if summary.TripsEmitted != 1 {
+		t.Fatalf("TripsEmitted = %d, want 1", summary.TripsEmitted)
+	}
+	if strings.Contains(string(raw), `"Bearing": "360.0"`) {
+		t.Fatalf("payload emitted invalid SIRI Bearing 360.0: %s", string(raw))
+	}
+	visits, err := siri.ParseJSONVisits(bytes.NewReader(raw))
+	if err != nil {
+		t.Fatalf("ParseJSONVisits() error = %v", err)
+	}
+	if len(visits) != 1 || visits[0].Bearing != 0.0 {
+		t.Fatalf("visits = %+v, want single visit with Bearing 0.0", visits)
+	}
+
+	// Normal night (2026-03-25 23:30+02:00, NOT spring-forward eve) must evaluate
+	// only 2 service dates (2026-03-24 and 2026-03-25), never day+1.
+	_, nightSummary, err := GenerateSyntheticSIRI(gtfsZip, SynthOptions{
+		TargetTime: time.Date(2026, time.March, 25, 23, 30, 0, 0, loc),
+		MaxTrips:   10,
+		Seed:       1,
+	})
+	if err != nil {
+		t.Fatalf("GenerateSyntheticSIRI(normal night) error = %v", err)
+	}
+	if len(nightSummary.ActiveServiceDates) != 2 ||
+		nightSummary.ActiveServiceDates[0] != "2026-03-24" ||
+		nightSummary.ActiveServiceDates[1] != "2026-03-25" {
+		t.Fatalf("ActiveServiceDates on normal night = %v, want [2026-03-24 2026-03-25]", nightSummary.ActiveServiceDates)
 	}
 }

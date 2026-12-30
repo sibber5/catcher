@@ -401,6 +401,20 @@ func TestFetcher_ExpiredDeadlineSkipsFallbackButCountsPrimaryFailure(t *testing.
 	if got := fallbackCalls.Load(); got != 0 {
 		t.Fatalf("fallbackCalls = %d, want 0 when context deadline already exceeded", got)
 	}
+
+	// Subsequent fetch with a fresh context must route directly to Mobility
+	// Database fallback instead of hanging on primary again.
+	res, err := fetcher.Fetch(t.Context(), "", "")
+	if err != nil {
+		t.Fatalf("subsequent Fetch() after deadline threshold error = %v", err)
+	}
+	_ = readAllAndClose(t, res.Body)
+	if res.Source != gtfs.SourceMobilityDatabase {
+		t.Fatalf("subsequent Fetch() Source = %q, want %q", res.Source, gtfs.SourceMobilityDatabase)
+	}
+	if got := fallbackCalls.Load(); got != 1 {
+		t.Fatalf("subsequent Fetch() fallbackCalls = %d, want 1", got)
+	}
 }
 
 func TestFetcher_CrossHostRedirectSupported(t *testing.T) {

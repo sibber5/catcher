@@ -233,18 +233,19 @@ func GenerateSyntheticSIRI(gtfsZipPath string, opts SynthOptions) (payload []byt
 			origin:  currNoon.Add(-12 * time.Hour),
 		},
 	}
-	if target.Hour() >= 23 {
+	nextNoon := time.Date(ty, tm, td+1, 12, 0, 0, 0, loc)
+	nextOrigin := nextNoon.Add(-12 * time.Hour)
+	if !target.Before(nextOrigin) {
 		// On spring-forward DST eve, next service day's (local_noon - 12h) starts at 23:00.
-		nextNoon := time.Date(ty, tm, td+1, 12, 0, 0, 0, loc)
 		days = append(days, serviceDayWindow{
 			isoDate: nextNoon.Format("2006-01-02"),
 			ymd:     nextNoon.Format("20060102"),
 			weekday: nextNoon.Weekday(),
-			origin:  nextNoon.Add(-12 * time.Hour),
+			origin:  nextOrigin,
 		})
 	}
 
-	data, err := loadSynthGTFS(gtfsZipPath, days)
+	data, err := loadSynthGTFS(gtfsZipPath, days, target)
 	if err != nil {
 		return nil, SynthSummary{}, err
 	}
@@ -347,7 +348,7 @@ func GenerateSyntheticSIRI(gtfsZipPath string, opts SynthOptions) (payload []byt
 					Latitude:  strconv.FormatFloat(c.lat, 'f', 6, 64),
 					Longitude: strconv.FormatFloat(c.lon, 'f', 6, 64),
 				},
-				Bearing:  strconv.FormatFloat(c.bearing, 'f', 1, 64),
+				Bearing:  formatSIRIBearing(c.bearing),
 				Velocity: strconv.FormatFloat(c.velocityKmh, 'f', 0, 64),
 				MonitoredCall: synthMonitoredCall{
 					StopPointRef:     c.stopPointRef,
@@ -391,6 +392,7 @@ func buildCandidate(
 ) (synthCandidate, bool) {
 	shapePts := shapes[trip.shapeID]
 	hasShape := trip.shapeID != "" && len(shapePts) >= 2
+	firstST := stList[0]
 	lastST := stList[len(stList)-1]
 
 	// Detect stop dwell: vehicle is stationary at stop k with velocity 0 and
@@ -445,7 +447,7 @@ func buildCandidate(
 	usedShape := false
 
 	if hasShape {
-		lat, lon, bearing, velocityKmh = interpolateAlongShape(shapePts, prevST, nextST, lastST, effectiveOffset, firstDep, lastArr)
+		lat, lon, bearing, velocityKmh = interpolateAlongShape(shapePts, firstST, prevST, nextST, lastST, effectiveOffset, firstDep, lastArr)
 		usedShape = true
 	} else {
 		lat, lon, bearing, velocityKmh = interpolateStraightLine(prevStop, nextStop, prevST, nextST, effectiveOffset)
@@ -476,11 +478,12 @@ func buildCandidate(
 func dwellForwardBearing(stList []synthStopTime, k int, stops map[string]synthStop, shapePts []synthShapePoint) float64 {
 	st := stList[k]
 	if len(shapePts) >= 2 && st.hasDist {
+		firstST := stList[0]
 		lastST := stList[len(stList)-1]
 		if shapeHasMonotonicDist(shapePts) {
-			if scale, ok := scaleForShapeDist(shapePts, st.shapeDist, lastST); ok {
-				clamped := min(max(st.shapeDist*scale, shapePts[0].dist), shapePts[len(shapePts)-1].dist)
-				idx, _ := locateOnShapeDist(shapePts, clamped)
+			if mapper, ok := newShapeDistMapper(shapePts, st.shapeDist, firstST, lastST); ok {
+				mapped := mapper.mapDist(st.shapeDist)
+				idx, _ := locateOnShapeDist(shapePts, mapped)
 				return bearingAlongShape(shapePts, idx)
 			}
 		}
@@ -558,22 +561,64 @@ func cumDistAtShapeDist(pts []synthShapePoint, targetDist float64) float64 {
 	return pts[idx].cumDist + frac*(pts[idx+1].cumDist-pts[idx].cumDist)
 }
 
-func scaleForShapeDist(pts []synthShapePoint, nextDist float64, lastST synthStopTime) (float64, bool) {
+type shapeDistMapper struct {
+	minD      float64
+	maxD      float64
+	stopStart float64
+	scale     float64
+	direct    bool
+}
+
+func (m shapeDistMapper) mapDist(d float64) float64 {
+	if m.direct {
+		return min(max(d, m.minD), m.maxD)
+	}
+	return min(max(m.minD+(d-m.stopStart)*m.scale, m.minD), m.maxD)
+}
+
+func newShapeDistMapper(pts []synthShapePoint, nextDist float64, firstST, lastST synthStopTime) (shapeDistMapper, bool) {
+	minD := pts[0].dist
 	maxD := pts[len(pts)-1].dist
-	if maxD <= 0 {
-		return 0, false
+	shapeSpan := maxD - minD
+	if shapeSpan <= 0 {
+		return shapeDistMapper{}, false
 	}
-	if lastST.hasDist && lastST.shapeDist > 0 {
-		ratio := lastST.shapeDist / maxD
-		if ratio >= 0.5 && ratio <= 1.5 {
-			return 1.0, true
+
+	var stopStart float64
+	if firstST.hasDist {
+		stopStart = firstST.shapeDist
+	}
+
+	if lastST.hasDist {
+		stopEnd := max(lastST.shapeDist, nextDist)
+		stopSpan := stopEnd - stopStart
+		if stopSpan <= 0 {
+			return shapeDistMapper{}, false
 		}
-		return maxD / lastST.shapeDist, true
+		ratio := stopSpan / shapeSpan
+		if stopStart >= minD && stopEnd <= maxD+0.5*shapeSpan && ratio >= 0.5 && ratio <= 1.5 {
+			return shapeDistMapper{
+				minD:   minD,
+				maxD:   maxD,
+				direct: true,
+			}, true
+		}
+		return shapeDistMapper{
+			minD:      minD,
+			maxD:      maxD,
+			stopStart: stopStart,
+			scale:     shapeSpan / stopSpan,
+		}, true
 	}
-	if nextDist <= 1.5*maxD {
-		return 1.0, true
+
+	if nextDist >= minD && nextDist <= maxD+0.5*shapeSpan && (!firstST.hasDist || firstST.shapeDist >= minD) {
+		return shapeDistMapper{
+			minD:   minD,
+			maxD:   maxD,
+			direct: true,
+		}, true
 	}
-	return 0, false
+	return shapeDistMapper{}, false
 }
 
 func mapStopDistToCumDist(distVal, prevDist, nextDist float64, lastST synthStopTime, totalCumDist float64) (targetCum, prevCum, nextCum float64, ok bool) {
@@ -630,7 +675,7 @@ func bearingAlongShape(pts []synthShapePoint, idx int) float64 {
 
 func interpolateAlongShape(
 	pts []synthShapePoint,
-	prevST, nextST, lastST synthStopTime,
+	firstST, prevST, nextST, lastST synthStopTime,
 	effectiveOffset, firstDep, lastArr time.Duration,
 ) (lat, lon, bearing, velocityKmh float64) {
 	totalCumDist := pts[len(pts)-1].cumDist
@@ -645,12 +690,10 @@ func interpolateAlongShape(
 
 	if prevST.hasDist && nextST.hasDist && nextST.shapeDist >= prevST.shapeDist {
 		if shapeHasMonotonicDist(pts) {
-			if scale, ok := scaleForShapeDist(pts, nextST.shapeDist, lastST); ok {
-				minD := pts[0].dist
-				maxD := pts[len(pts)-1].dist
-				prevD := min(max(prevST.shapeDist*scale, minD), maxD)
-				nextD := min(max(nextST.shapeDist*scale, minD), maxD)
-				distVal := min(max(prevD+segFrac*(nextD-prevD), minD), maxD)
+			if mapper, ok := newShapeDistMapper(pts, nextST.shapeDist, firstST, lastST); ok {
+				prevD := mapper.mapDist(prevST.shapeDist)
+				nextD := mapper.mapDist(nextST.shapeDist)
+				distVal := min(max(prevD+segFrac*(nextD-prevD), mapper.minD), mapper.maxD)
 
 				idx, frac = locateOnShapeDist(pts, distVal)
 				startCum := cumDistAtShapeDist(pts, prevD)
@@ -757,6 +800,26 @@ func initialBearingDeg(lat1, lon1, lat2, lon2 float64) float64 {
 	return math.Mod(deg+360.0, 360.0)
 }
 
+func formatSIRIBearing(deg float64) string {
+	norm := math.Mod(deg, 360.0)
+	if norm < 0 {
+		norm += 360.0
+	}
+	rounded := math.Round(norm*10.0) / 10.0
+	if rounded >= 360.0 || rounded == 0 {
+		rounded = 0.0
+	}
+	return strconv.FormatFloat(rounded, 'f', 1, 64)
+}
+
+type synthTripWindow struct {
+	minSeq   int
+	maxSeq   int
+	firstDep time.Duration
+	lastArr  time.Duration
+	count    int
+}
+
 type synthGTFSData struct {
 	routes              map[string]synthRoute
 	trips               []synthTrip
@@ -767,7 +830,7 @@ type synthGTFSData struct {
 	hasCalendar         bool
 }
 
-func loadSynthGTFS(zipPath string, days []serviceDayWindow) (data synthGTFSData, retErr error) {
+func loadSynthGTFS(zipPath string, days []serviceDayWindow, target time.Time) (data synthGTFSData, retErr error) {
 	cleaned := filepath.Clean(zipPath)
 	f, err := os.Open(cleaned)
 	if err != nil {
@@ -849,20 +912,29 @@ func loadSynthGTFS(zipPath string, days []serviceDayWindow) (data synthGTFSData,
 		return synthGTFSData{}, err
 	}
 
-	activeTripIDs := make(map[string]struct{}, len(data.trips))
-	for _, trip := range data.trips {
-		activeTripIDs[trip.tripID] = struct{}{}
-	}
-	if len(activeTripIDs) == 0 {
+	if len(data.trips) == 0 {
 		data.stopTimesByTrip = make(map[string][]synthStopTime)
 	} else {
-		data.stopTimesByTrip, err = readSynthStopTimes(stopTimesFile, activeTripIDs)
-		if err != nil {
-			return synthGTFSData{}, err
+		// Pass 1: track only compact per-trip [firstDep, lastArr] windows across
+		// stop_times.txt so out-of-window trips never allocate stop_time slices.
+		windowTrips, windowTripIDs, selectErr := selectWindowTrips(stopTimesFile, data.trips, data.hasCalendar, data.activeServicesByDay, days, target)
+		if selectErr != nil {
+			return synthGTFSData{}, selectErr
+		}
+		data.trips = windowTrips
+
+		// Pass 2: materialize []synthStopTime only for trips active at target.
+		if len(windowTripIDs) == 0 {
+			data.stopTimesByTrip = make(map[string][]synthStopTime)
+		} else {
+			data.stopTimesByTrip, err = readSynthStopTimes(stopTimesFile, windowTripIDs)
+			if err != nil {
+				return synthGTFSData{}, err
+			}
 		}
 	}
 
-	if shapesFile, ok := files["shapes.txt"]; ok {
+	if shapesFile, hasShapes := files["shapes.txt"]; hasShapes {
 		activeShapeIDs := make(map[string]struct{})
 		for _, trip := range data.trips {
 			if trip.shapeID == "" {
@@ -1047,6 +1119,148 @@ func readSynthStops(f *zip.File) (map[string]synthStop, error) {
 		return nil, fmt.Errorf("probe: close stops.txt: %w", closeErr)
 	}
 	return out, nil
+}
+
+func selectWindowTrips(
+	stopTimesFile *zip.File,
+	trips []synthTrip,
+	hasCalendar bool,
+	activeServicesByDay []map[string]struct{},
+	days []serviceDayWindow,
+	target time.Time,
+) ([]synthTrip, map[string]struct{}, error) {
+	activeTripIDs := make(map[string]struct{}, len(trips))
+	for _, trip := range trips {
+		activeTripIDs[trip.tripID] = struct{}{}
+	}
+
+	windows, err := scanSynthStopTimeWindows(stopTimesFile, activeTripIDs)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	dayOffsets := make([]time.Duration, len(days))
+	for i, day := range days {
+		dayOffsets[i] = target.Sub(day.origin)
+	}
+
+	windowTripIDs := make(map[string]struct{})
+	var windowTrips []synthTrip
+	for _, trip := range trips {
+		w, hasWindow := windows[trip.tripID]
+		if !hasWindow || w.count < 2 {
+			continue
+		}
+		inWindow := false
+		for i := range days {
+			if hasCalendar {
+				if _, active := activeServicesByDay[i][trip.serviceID]; !active {
+					continue
+				}
+			}
+			if dayOffsets[i] >= w.firstDep && dayOffsets[i] <= w.lastArr {
+				inWindow = true
+				break
+			}
+		}
+		if inWindow {
+			windowTripIDs[trip.tripID] = struct{}{}
+			windowTrips = append(windowTrips, trip)
+		}
+	}
+	return windowTrips, windowTripIDs, nil
+}
+
+func scanSynthStopTimeWindows(f *zip.File, activeTripIDs map[string]struct{}) (map[string]synthTripWindow, error) {
+	cr, cols, closer, err := openBOMStrippedZipCSV(f)
+	if err != nil {
+		return nil, err
+	}
+	tripIDIdx, hasTripID := cols["trip_id"]
+	stopIDIdx, hasStopID := cols["stop_id"]
+	seqIdx, hasSeq := cols["stop_sequence"]
+	if !hasTripID || !hasStopID || !hasSeq {
+		closeIgnore(closer)
+		return nil, errors.New("probe: stop_times.txt missing trip_id, stop_id, or stop_sequence")
+	}
+	arrIdx := optionalCol(cols, "arrival_time")
+	depIdx := optionalCol(cols, "departure_time")
+
+	windows := make(map[string]synthTripWindow, len(activeTripIDs))
+	for {
+		rec, readErr := cr.Read()
+		if errors.Is(readErr, io.EOF) {
+			break
+		}
+		if readErr != nil {
+			closeIgnore(closer)
+			return nil, fmt.Errorf("probe: read stop_times.txt: %w", readErr)
+		}
+		tripID := strings.TrimSpace(fieldAt(rec, tripIDIdx))
+		if tripID == "" {
+			continue
+		}
+		if _, active := activeTripIDs[tripID]; !active {
+			continue
+		}
+		if strings.TrimSpace(fieldAt(rec, stopIDIdx)) == "" {
+			continue
+		}
+		seq, seqErr := strconv.Atoi(strings.TrimSpace(fieldAt(rec, seqIdx)))
+		if seqErr != nil {
+			closeIgnore(closer)
+			return nil, fmt.Errorf("probe: invalid stop_sequence for trip %q: %w", tripID, seqErr)
+		}
+
+		arrRaw := strings.TrimSpace(fieldAt(rec, arrIdx))
+		depRaw := strings.TrimSpace(fieldAt(rec, depIdx))
+		if arrRaw == "" {
+			arrRaw = depRaw
+		}
+		if depRaw == "" {
+			depRaw = arrRaw
+		}
+		if arrRaw == "" {
+			continue
+		}
+
+		arrDur, arrErr := parseGTFSTime(arrRaw)
+		if arrErr != nil {
+			closeIgnore(closer)
+			return nil, fmt.Errorf("probe: invalid arrival_time %q for trip %q: %w", arrRaw, tripID, arrErr)
+		}
+		depDur, depErr := parseGTFSTime(depRaw)
+		if depErr != nil {
+			closeIgnore(closer)
+			return nil, fmt.Errorf("probe: invalid departure_time %q for trip %q: %w", depRaw, tripID, depErr)
+		}
+
+		w, exists := windows[tripID]
+		if !exists {
+			windows[tripID] = synthTripWindow{
+				minSeq:   seq,
+				maxSeq:   seq,
+				firstDep: depDur,
+				lastArr:  arrDur,
+				count:    1,
+			}
+			continue
+		}
+		w.count++
+		if seq < w.minSeq {
+			w.minSeq = seq
+			w.firstDep = depDur
+		}
+		if seq >= w.maxSeq {
+			w.maxSeq = seq
+			w.lastArr = arrDur
+		}
+		windows[tripID] = w
+	}
+	if closeErr := closer.Close(); closeErr != nil {
+		return nil, fmt.Errorf("probe: close stop_times.txt: %w", closeErr)
+	}
+	return windows, nil
 }
 
 func readSynthStopTimes(f *zip.File, activeTripIDs map[string]struct{}) (map[string][]synthStopTime, error) {
