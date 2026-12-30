@@ -118,7 +118,7 @@ func (r AlertsAuditReport) FormatMarkdown() string {
 	buf = fmt.Appendf(buf, "## GTFS-RT Service Alerts Audit\n\n")
 	buf = fmt.Appendf(buf, "| Metric | Value |\n")
 	buf = fmt.Appendf(buf, "| :--- | ---: |\n")
-	buf = fmt.Appendf(buf, "| Content-Encoding | `%s` (gzip=%t) |\n", r.ContentEncoding, r.GzipSupported)
+	buf = fmt.Appendf(buf, "| Content-Encoding | `%s` (gzip=%t) |\n", markdownCell(r.ContentEncoding), r.GzipSupported)
 	buf = fmt.Appendf(buf, "| Wire / Decoded Bytes | %d / %d |\n", r.CompressedBytes, r.UncompressedBytes)
 	buf = fmt.Appendf(buf, "| Total Alerts (Unique) | %d (%d) |\n", r.Summary.TotalAlerts, r.Summary.UniqueAlerts)
 	buf = fmt.Appendf(buf, "| Missing `route_id` (Unique) | %d (%.1f%%) / %d unique |\n",
@@ -129,6 +129,7 @@ func (r AlertsAuditReport) FormatMarkdown() string {
 	buf = fmt.Appendf(buf, "| Fixtures Exported | %d |\n", r.FixturesExported)
 	buf = fmt.Appendf(buf, "| Estimated Daily Alerts | %d |\n", r.EstimatedDailyAlerts)
 	buf = fmt.Appendf(buf, "| Estimated Daily LLM Calls | %d |\n", r.EstimatedDailyLLMParseCalls)
+	buf = fmt.Appendf(buf, "| Estimated Daily Tokens | %d |\n", r.EstimatedDailyTokens)
 	buf = fmt.Appendf(buf, "| Estimated Daily Cost (USD) | $%.4f (budget <=$%.2f, within=%t) |\n",
 		r.EstimatedDailyCostUSD, DailyAlertsLLMBudgetUSD, r.WithinDailyBudget)
 
@@ -140,7 +141,7 @@ func (r AlertsAuditReport) FormatMarkdown() string {
 		slices.Sort(langs)
 		buf = fmt.Appendf(buf, "\n### Languages\n\n| Language | Count |\n| :--- | ---: |\n")
 		for _, lang := range langs {
-			buf = fmt.Appendf(buf, "| `%s` | %d |\n", lang, r.Summary.LanguageCounts[lang])
+			buf = fmt.Appendf(buf, "| `%s` | %d |\n", markdownCell(lang), r.Summary.LanguageCounts[lang])
 		}
 	}
 	return string(buf)

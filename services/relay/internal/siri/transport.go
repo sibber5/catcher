@@ -42,6 +42,11 @@ type Transport interface {
 	FetchStopMonitoring(ctx context.Context, stopCode string) (StreamResponse, error)
 }
 
+// SecretRedactor scrubs transport-scoped credentials from error text.
+type SecretRedactor interface {
+	RedactSecrets(msg string) string
+}
+
 func validateHTTPURL(rawURL, label string) (*url.URL, error) {
 	trimmed := strings.TrimSpace(rawURL)
 	if trimmed == "" {
@@ -52,7 +57,7 @@ func validateHTTPURL(rawURL, label string) (*url.URL, error) {
 		return nil, fmt.Errorf("siri: invalid %s: %s", label, netbind.SafeError(err))
 	}
 	scheme := strings.ToLower(u.Scheme)
-	if (scheme != "http" && scheme != "https") || u.Host == "" {
+	if (scheme != "http" && scheme != "https") || u.Host == "" || u.Hostname() == "" {
 		return nil, fmt.Errorf("siri: invalid %s: must be an http or https URL with host", label)
 	}
 	return u, nil
@@ -89,7 +94,7 @@ func (e *HTTPStatusError) Error() string {
 	return fmt.Sprintf("siri %s: unexpected HTTP status %d", e.Transport, e.StatusCode)
 }
 
-func formatNonOKError(transportName string, statusCode int, detail string, drainErr, closeErr error, secret string) error {
+func formatNonOKError(transportName string, statusCode int, detail string, drainErr, closeErr error, redact func(string) string) error {
 	statusErr := &HTTPStatusError{
 		Transport:  transportName,
 		StatusCode: statusCode,
@@ -97,13 +102,20 @@ func formatNonOKError(transportName string, statusCode int, detail string, drain
 	}
 	cleanupErr := errors.Join(drainErr, closeErr)
 	if cleanupErr != nil {
-		return fmt.Errorf("%w (cleanup: %s)", statusErr, redactSecret(netbind.SafeError(cleanupErr), secret))
+		msg := netbind.SafeError(cleanupErr)
+		if redact != nil {
+			msg = redact(msg)
+		}
+		return fmt.Errorf("%w (cleanup: %s)", statusErr, msg)
 	}
 	return statusErr
 }
 
-func wrapRequestError(transportName, action string, err error, secret string) error {
-	safeMsg := redactSecret(netbind.SafeError(err), secret)
+func wrapRequestError(transportName, action string, err error, redact func(string) string) error {
+	safeMsg := netbind.SafeError(err)
+	if redact != nil {
+		safeMsg = redact(safeMsg)
+	}
 	switch {
 	case errors.Is(err, context.Canceled):
 		return fmt.Errorf("siri %s: %s: %w (%s)", transportName, action, context.Canceled, safeMsg)

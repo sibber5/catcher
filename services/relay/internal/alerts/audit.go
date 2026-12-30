@@ -30,43 +30,43 @@ const (
 
 var (
 	emailRegexp = regexp.MustCompile(`(?i)[a-z0-9._%+\-]+@[a-z0-9.\-]+\.[a-z]{2,}`)
-	phoneRegexp = regexp.MustCompile(`(?:\+[1-9]\d{0,2}[-.\s]?\(?\d{1,4}\)?(?:[-.\s]?\d{2,4}){2,3}\b|\b0(?:[23489]|[57]\d)[-.\s]?(?:\d{3}[-.\s]?\d{4}|\d{4}[-.\s]?\d{3})\b|\b1[-.\s]?[78]00(?:[-.\s]?\d{2,3}){2,3}\b|\(\d{2,3}\)[-.\s]?(?:\d{3}[-.\s]?\d{4}|\d{4}[-.\s]?\d{3})\b|\b\d{3}[-.\s]\d{3}[-.\s]\d{4}\b)`)
+	phoneRegexp = regexp.MustCompile(`(?:\+[1-9]\d{0,2}[-.\s]?\(?\d{1,4}\)?(?:[-.\s]?\d{2,4}){2,3}\b|\b0(?:[23489]|[57]\d)[-.\s]?(?:\d{3}[-.\s]?\d{4}|\d{4}[-.\s]?\d{3}|\d{2}[-.\s]\d{2}[-.\s]\d{3}|\d{3}[-.\s]\d{2}[-.\s]\d{2})\b|\b1[-.\s]?[78]00(?:[-.\s]?\d{2,3}){2,3}\b|\(\d{2,3}\)[-.\s]?(?:\d{3}[-.\s]?\d{4}|\d{4}[-.\s]?\d{3}|\d{2}[-.\s]\d{2}[-.\s]\d{3}|\d{3}[-.\s]\d{2}[-.\s]\d{2})\b|\b\d{3}[-.\s]\d{3}[-.\s]\d{4}\b)`)
 )
 
 // AuditSummary reports GTFS-RT Service Alerts informed_entity completeness
 // statistics and language breakdown for a single feed snapshot.
 type AuditSummary struct {
-	TotalAlerts             int
-	UniqueAlerts            int
-	WithRouteID             int
-	WithStopID              int
-	WithAgencyID            int
-	WithTripID              int
-	MissingRouteID          int
-	MissingStopID           int
-	UniqueMissingRouteID    int
-	UniqueMissingStopID     int
-	MissingBothRouteAndStop int
-	PctMissingRouteID       float64
-	PctMissingStopID        float64
-	PctTextOnly             float64
-	LanguageCounts          map[string]int
-	FeedTimestamp           uint64
+	TotalAlerts             int            `json:"total_alerts"`
+	UniqueAlerts            int            `json:"unique_alerts"`
+	WithRouteID             int            `json:"with_route_id"`
+	WithStopID              int            `json:"with_stop_id"`
+	WithAgencyID            int            `json:"with_agency_id"`
+	WithTripID              int            `json:"with_trip_id"`
+	MissingRouteID          int            `json:"missing_route_id"`
+	MissingStopID           int            `json:"missing_stop_id"`
+	UniqueMissingRouteID    int            `json:"unique_missing_route_id"`
+	UniqueMissingStopID     int            `json:"unique_missing_stop_id"`
+	MissingBothRouteAndStop int            `json:"missing_both_route_and_stop"`
+	PctMissingRouteID       float64        `json:"pct_missing_route_id"`
+	PctMissingStopID        float64        `json:"pct_missing_stop_id"`
+	PctTextOnly             float64        `json:"pct_text_only"`
+	LanguageCounts          map[string]int `json:"language_counts"`
+	FeedTimestamp           uint64         `json:"feed_timestamp"`
 }
 
 // SanitizedAlert represents a PII-scrubbed GTFS-RT Service Alert fixture.
 type SanitizedAlert struct {
-	ID              string
-	HeaderText      string
-	DescriptionText string
-	Language        string
-	RouteIDs        []string
-	StopIDs         []string
-	AgencyIDs       []string
-	ActivePeriods   [][2]uint64
-	Cause           string
-	Effect          string
-	SeverityLevel   string
+	ID              string      `json:"id"`
+	HeaderText      string      `json:"header_text"`
+	DescriptionText string      `json:"description_text"`
+	Language        string      `json:"language"`
+	RouteIDs        []string    `json:"route_ids,omitempty"`
+	StopIDs         []string    `json:"stop_ids,omitempty"`
+	AgencyIDs       []string    `json:"agency_ids,omitempty"`
+	ActivePeriods   [][2]uint64 `json:"active_periods,omitempty"`
+	Cause           string      `json:"cause"`
+	Effect          string      `json:"effect"`
+	SeverityLevel   string      `json:"severity_level"`
 }
 
 // AuditFeed decodes a GTFS-RT FeedMessage protobuf payload, computes
@@ -290,16 +290,27 @@ func extractPreferredTranslation(ts *gtfs.TranslatedString) (text, declaredLang 
 }
 
 func translationPriority(langTag, text string) int {
-	if langTag == langHebrew || containsScript(text, unicode.Hebrew) {
+	switch langTag {
+	case langHebrew:
 		return 0
-	}
-	if langTag == langArabic || containsScript(text, unicode.Arabic) {
-		return 1
-	}
-	if langTag == langEnglish || containsScript(text, unicode.Latin) {
+	case "":
+		if containsScript(text, unicode.Hebrew) {
+			return 1
+		}
+		if containsScript(text, unicode.Latin) {
+			return 4
+		}
+		if containsScript(text, unicode.Arabic) {
+			return 5
+		}
+		return 6
+	case langEnglish:
 		return 2
+	case langArabic:
+		return 3
+	default:
+		return 6
 	}
-	return 3
 }
 
 func containsScript(s string, table *unicode.RangeTable) bool {

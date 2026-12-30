@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"strings"
 
 	"github.com/spf13/cobra"
@@ -41,8 +42,11 @@ func newAlertsAuditCmd(rootOpts *rootOptions) *cobra.Command {
 			if alertsURL == "" {
 				return newUsageError(errors.New("--alerts-url (or CATCHER_RELAY_ALERTS_URL) is required"))
 			}
-			if maxFixtures < 0 {
-				return newUsageError(fmt.Errorf("--max-fixtures must be non-negative (got %d)", maxFixtures))
+			if maxFixtures <= 0 {
+				return newUsageError(fmt.Errorf("--max-fixtures must be positive (got %d)", maxFixtures))
+			}
+			if trimmed := strings.TrimSpace(outFixtures); trimmed != "" && filepath.Clean(trimmed) == "." {
+				return newUsageError(fmt.Errorf("invalid --out-fixtures path %q", outFixtures))
 			}
 
 			client, err := newUpstreamClient(rootOpts, false, rootOpts.timeout)
@@ -73,6 +77,8 @@ func newAlertsAuditCmd(rootOpts *rootOptions) *cobra.Command {
 				if writeErr := writeFileAtomic(outFixtures, rawFixtures); writeErr != nil {
 					return scrubError(writeErr, authHeaderValue)
 				}
+			} else {
+				report.FixturesExported = 0
 			}
 
 			return writeReport(cmd.OutOrStdout(), rootOpts.outputFormat, report, report.FormatMarkdown)

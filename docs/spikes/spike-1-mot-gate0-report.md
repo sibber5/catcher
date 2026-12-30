@@ -182,6 +182,7 @@ Allowed values for `live_feed_status`: `live_siri` | `stop_monitoring_poll` | `s
 | `ExpectedArrivalCoveragePct` | `<XX.X>%` | Live `ExpectedArrivalTime` coverage |
 | `ObservedVisitTransitions` | `<N>` | Multi-pass visit disappearances observed |
 | `DisappearanceLagStats.Samples` | `<N>` | Sample size across passes 2..N |
+| `DisappearanceLagStats.EarlyDisappearances` | `<N>` | Pre-arrival disappearances (`lag < 0`, e.g., early cancellations) |
 | `DisappearanceLagStats.PassWindowSec` | `<XX.X>s` | Polling cadence / quantization window |
 | `DisappearanceLagStats.MinSec` | `<XX.X>s` | Minimum disappearance lag |
 | `DisappearanceLagStats.MedianSec` | `<XX.X>s` | Quantization decision input |
@@ -243,8 +244,11 @@ spike1-probe alerts-audit \
 | `ContentEncoding` (`GzipSupported`) | `<encoding>` (`<true/false>`) | — |
 | `CompressedBytes` / `UncompressedBytes` | `<N>` / `<N>` | — |
 | `Summary.TotalAlerts` | `<N>` | — |
-| Missing `route_id` (`MissingRouteID` / `PctMissingRouteID`) | `<N>` (`<XX.X>%`) | Calibrates LLM fallback parse volume |
-| Missing `stop_id` (`MissingStopID` / `PctMissingStopID`) | `<N>` (`<XX.X>%`) | Calibrates stop-level selector coverage |
+| `Summary.UniqueAlerts` | `<N>` | Deduplicated alerts (SHA-256 normalized text) |
+| Missing `route_id` (`MissingRouteID` / `PctMissingRouteID`) | `<N>` (`<XX.X>%`) | Raw alerts missing `route_id` |
+| Unique Missing `route_id` (`Summary.UniqueMissingRouteID`) | `<N>` | Deduplicated alerts driving LLM fallback parse volume |
+| Missing `stop_id` (`MissingStopID` / `PctMissingStopID`) | `<N>` (`<XX.X>%`) | Raw alerts missing `stop_id` |
+| Unique Missing `stop_id` (`Summary.UniqueMissingStopID`) | `<N>` | Deduplicated alerts missing stop-level selectors |
 | Text-Only Alerts (`MissingBothRouteAndStop` / `PctTextOnly`) | `<N>` (`<XX.X>%`) | Alerts missing both `route_id` and `stop_id` |
 | Language Mix (`LanguageCounts` — Hebrew `he`) | `<N>` (`<XX.X>%`) | — |
 | Language Mix (`LanguageCounts` — Arabic `ar`) | `<N>` (`<XX.X>%`) | — |

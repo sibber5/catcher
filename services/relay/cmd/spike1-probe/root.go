@@ -217,6 +217,9 @@ func newUpstreamClientWithPlainHTTP(
 		IdleConnTimeout:              defaultIdleConnTimeout,
 	})
 	if err != nil {
+		if errors.Is(err, netbind.ErrInvalidBindIP) {
+			return nil, newUsageError(err)
+		}
 		return nil, err
 	}
 	// Apply timeout per individual HTTP request instead of capping total command lifetime.
@@ -311,7 +314,14 @@ func scrubError(err error, secrets ...string) error {
 }
 
 func writeFileAtomic(rawPath string, data []byte) error {
-	cleaned := filepath.Clean(strings.TrimSpace(rawPath))
+	trimmed := strings.TrimSpace(rawPath)
+	if trimmed == "" {
+		return errors.New("output path must not be empty")
+	}
+	cleaned := filepath.Clean(trimmed)
+	if cleaned == "." {
+		return fmt.Errorf("invalid output path %q", rawPath)
+	}
 	dir := filepath.Dir(cleaned)
 	if err := os.MkdirAll(dir, 0o750); err != nil {
 		return fmt.Errorf("create output directory %q: %w", dir, err)

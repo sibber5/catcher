@@ -12,6 +12,8 @@ import (
 	"crypto/x509"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"io"
 	"math"
 	"net/http"
@@ -21,6 +23,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -493,12 +496,12 @@ func TestRunRailProbe_RespectsRateLimitAndEstimatesMonthlyEgress(t *testing.T) {
 		{StopID: "S6", StopCode: "37006", StopName: "Station 6"},
 	}
 
-	// Rate cap validation (> 1.2 req/s must fail).
+	// Rate cap validation (> 1.2 req/s must fail with ErrRailRateExceeded).
 	if _, err := RunRailProbe(t.Context(), &fakeRailTransport{calls: map[string]int{}}, stations, RailProbeOptions{
 		Window: 4 * time.Second, // 6 / 4 = 1.5 req/s > 1.2 req/s
 		Passes: 3,
-	}); err == nil {
-		t.Fatalf("expected error for rate > 1.2 req/s")
+	}); !errors.Is(err, ErrRailRateExceeded) {
+		t.Fatalf("RunRailProbe(rate > 1.2) error = %v, want %v", err, ErrRailRateExceeded)
 	}
 
 	synctest.Test(t, func(st *testing.T) {
@@ -544,8 +547,10 @@ func TestRunRailProbe_RespectsRateLimitAndEstimatesMonthlyEgress(t *testing.T) {
 		if !report.WithinEgressBudget {
 			st.Errorf("expected WithinEgressBudget == true")
 		}
-		if md := report.FormatMarkdown(); strings.TrimSpace(md) == "" {
-			st.Errorf("expected non-empty FormatMarkdown()")
+		md := report.FormatMarkdown()
+		wantWireRow := fmt.Sprintf("| Total Wire / Decoded Bytes | %d / %d |", report.TotalCompressedBytes, report.TotalUncompressedBytes)
+		if !strings.Contains(md, wantWireRow) {
+			st.Errorf("FormatMarkdown() missing %q:\n%s", wantWireRow, md)
 		}
 	})
 }
@@ -641,8 +646,10 @@ func TestRunAlertsAudit_ReturnsSummaryAndFixtures(t *testing.T) {
 	if !report.WithinDailyBudget {
 		t.Errorf("expected WithinDailyBudget == true, got cost=%.6f", report.EstimatedDailyCostUSD)
 	}
-	if md := report.FormatMarkdown(); strings.TrimSpace(md) == "" {
-		t.Errorf("expected non-empty FormatMarkdown()")
+	md := report.FormatMarkdown()
+	wantTokenRow := fmt.Sprintf("| Estimated Daily Tokens | %d |", report.EstimatedDailyTokens)
+	if !strings.Contains(md, wantTokenRow) {
+		t.Errorf("FormatMarkdown() missing %q:\n%s", wantTokenRow, md)
 	}
 }
 
@@ -1181,7 +1188,7 @@ func TestInspectSOAPAllActiveTrips_ExtractsSOAP12ReasonText(t *testing.T) {
   </env:Body>
 </env:Envelope>`
 
-	supported, errMsg := inspectSOAPAllActiveTrips(strings.NewReader(soap12Fault))
+	supported, errMsg := inspectSOAPAllActiveTrips(strings.NewReader(soap12Fault), nil)
 	if supported {
 		t.Fatal("expected supported == false for SOAP 1.2 Fault")
 	}
@@ -1205,7 +1212,7 @@ func TestInspectSOAPAllActiveTrips_EmptyFaultReturnsFaultMessage(t *testing.T) {
   </soap:Body>
 </soap:Envelope>`
 
-	supported, errMsg := inspectSOAPAllActiveTrips(strings.NewReader(emptyFault))
+	supported, errMsg := inspectSOAPAllActiveTrips(strings.NewReader(emptyFault), nil)
 	if supported {
 		t.Fatal("expected supported == false for empty SOAP Fault")
 	}
@@ -1314,11 +1321,11 @@ func TestRunWireAudit_JSONErrorConditionNullIslandAndEmptyWarning(t *testing.T) 
 	t.Run("inspectSOAPAllActiveTrips accepts MOT GetStopMonitoringServiceResponse and rejects unknown XML", func(t *testing.T) {
 		t.Parallel()
 		motXML := `<S:Envelope xmlns:S="http://schemas.xmlsoap.org/soap/envelope/"><S:Body><ns2:GetStopMonitoringServiceResponse xmlns:ns2="http://new.webservice.namespace"><Answer><StopMonitoringDelivery><Status>true</Status><MonitoredStopVisit/></StopMonitoringDelivery></Answer></ns2:GetStopMonitoringServiceResponse></S:Body></S:Envelope>`
-		if ok, msg := inspectSOAPAllActiveTrips(strings.NewReader(motXML)); !ok || msg != "" {
+		if ok, msg := inspectSOAPAllActiveTrips(strings.NewReader(motXML), nil); !ok || msg != "" {
 			t.Fatalf("inspectSOAPAllActiveTrips(MOT) = (%v, %q), want (true, \"\")", ok, msg)
 		}
 		unknownXML := `<S:Envelope xmlns:S="http://schemas.xmlsoap.org/soap/envelope/"><S:Body><Other><MonitoredStopVisit/></Other></S:Body></S:Envelope>`
-		if ok, _ := inspectSOAPAllActiveTrips(strings.NewReader(unknownXML)); ok {
+		if ok, _ := inspectSOAPAllActiveTrips(strings.NewReader(unknownXML), nil); ok {
 			t.Fatal("expected inspectSOAPAllActiveTrips to reject unrecognized response element")
 		}
 	})
@@ -1528,7 +1535,7 @@ func TestGenerateSyntheticSIRI_DwellShapeDistCoincidentBearingAndSpringEve(t *te
 	prevST := synthStopTime{departure: 8 * time.Hour, shapeDist: 0, hasDist: true}
 	nextST := synthStopTime{arrival: 8*time.Hour + 2*time.Minute, shapeDist: 100, hasDist: true}
 	lastST := synthStopTime{arrival: 8*time.Hour + 20*time.Minute, shapeDist: 1000, hasDist: true}
-	lat, lon, brg, vel := interpolateAlongShape(pts, prevST, prevST, nextST, lastST, 8*time.Hour+time.Minute, 8*time.Hour, 8*time.Hour+20*time.Minute)
+	lat, lon, brg, vel := interpolateAlongShape(pts, prevST, prevST, nextST, lastST, 8*time.Hour+time.Minute, 8*time.Hour, 8*time.Hour+20*time.Minute, 0)
 	if math.Abs(lat-32.0050) > 1e-5 || math.Abs(lon-34.8000) > 1e-5 {
 		t.Errorf("monotonic shape_dist coords = (%.6f, %.6f), want (32.0050, 34.8000)", lat, lon)
 	}
@@ -1840,7 +1847,7 @@ func TestInspectSOAPAllActiveTrips_IgnoresVisitStatusAndJoinsErrorConditionChunk
     </GetStopMonitoringServiceResponse>
   </S:Body>
 </S:Envelope>`
-		ok, errMsg := inspectSOAPAllActiveTrips(strings.NewReader(xmlBody))
+		ok, errMsg := inspectSOAPAllActiveTrips(strings.NewReader(xmlBody), nil)
 		if !ok || errMsg != "" {
 			t.Fatalf("inspectSOAPAllActiveTrips() = (%v, %q), want (true, \"\")", ok, errMsg)
 		}
@@ -1863,7 +1870,7 @@ func TestInspectSOAPAllActiveTrips_IgnoresVisitStatusAndJoinsErrorConditionChunk
     </GetStopMonitoringServiceResponse>
   </S:Body>
 </S:Envelope>`
-		ok, errMsg := inspectSOAPAllActiveTrips(strings.NewReader(xmlBody))
+		ok, errMsg := inspectSOAPAllActiveTrips(strings.NewReader(xmlBody), nil)
 		if ok {
 			t.Fatal("expected supported == false on ErrorCondition")
 		}
@@ -1886,7 +1893,7 @@ func TestInspectSOAPAllActiveTrips_IgnoresVisitStatusAndJoinsErrorConditionChunk
     </GetStopMonitoringServiceResponse>
   </S:Body>
 </S:Envelope>`
-		if ok, errMsg := inspectSOAPAllActiveTrips(strings.NewReader(typedEmpty)); ok || !strings.Contains(errMsg, "CapabilityNotSupportedError") {
+		if ok, errMsg := inspectSOAPAllActiveTrips(strings.NewReader(typedEmpty), nil); ok || !strings.Contains(errMsg, "CapabilityNotSupportedError") {
 			t.Fatalf("typed empty ErrorCondition = (%v, %q), want (false, contains CapabilityNotSupportedError)", ok, errMsg)
 		}
 
@@ -1903,7 +1910,7 @@ func TestInspectSOAPAllActiveTrips_IgnoresVisitStatusAndJoinsErrorConditionChunk
     </ServiceDelivery>
   </S:Body>
 </S:Envelope>`
-		if ok, errMsg := inspectSOAPAllActiveTrips(strings.NewReader(bodySD)); !ok || errMsg != "" {
+		if ok, errMsg := inspectSOAPAllActiveTrips(strings.NewReader(bodySD), nil); !ok || errMsg != "" {
 			t.Fatalf("Body.ServiceDelivery = (%v, %q), want (true, \"\")", ok, errMsg)
 		}
 
@@ -1916,7 +1923,7 @@ func TestInspectSOAPAllActiveTrips_IgnoresVisitStatusAndJoinsErrorConditionChunk
     </ServiceDelivery>
   </S:Body>
 </S:Envelope>`
-		if ok, errMsg := inspectSOAPAllActiveTrips(strings.NewReader(zeroVisits)); ok || errMsg != "SOAP response contained 0 MonitoredStopVisit records" {
+		if ok, errMsg := inspectSOAPAllActiveTrips(strings.NewReader(zeroVisits), nil); ok || errMsg != "SOAP response contained 0 MonitoredStopVisit records" {
 			t.Fatalf("zero visits = (%v, %q), want 0-visit message", ok, errMsg)
 		}
 	})
@@ -1942,7 +1949,7 @@ func TestSynthSIRI_MissingLastStopDistUnitMismatchZeroSegAndVelocityCap(t *testi
 		nextST := synthStopTime{arrival: 8*time.Hour + 2*time.Minute, shapeDist: 1000, hasDist: true}
 		lastST := synthStopTime{arrival: 8*time.Hour + 20*time.Minute, hasDist: false}
 
-		lat, lon, _, vel := interpolateAlongShape(ptsNoDist, prevST, prevST, nextST, lastST, 8*time.Hour+time.Minute, 8*time.Hour, 8*time.Hour+20*time.Minute)
+		lat, lon, _, vel := interpolateAlongShape(ptsNoDist, prevST, prevST, nextST, lastST, 8*time.Hour+time.Minute, 8*time.Hour, 8*time.Hour+20*time.Minute, 0)
 		// Halfway along 0..1000m is 500m (~0.0045 deg north of 32.00), nowhere near terminus (32.10).
 		if lat > 32.02 || math.Abs(lon-34.80) > 1e-5 {
 			t.Fatalf("missing lastST teleported vehicle to (%.5f, %.5f), want ~32.0045, 34.80", lat, lon)
@@ -1959,7 +1966,7 @@ func TestSynthSIRI_MissingLastStopDistUnitMismatchZeroSegAndVelocityCap(t *testi
 		lastST := synthStopTime{arrival: 8*time.Hour + 20*time.Minute, hasDist: false}
 
 		// 10m into a 20m trip -> 50% of shape (~32.054), NOT clamped at terminus 32.10.
-		lat, _, _, _ := interpolateAlongShape(ptsNoDist, prevST, prevST, nextST, lastST, 8*time.Hour+10*time.Minute, 8*time.Hour, 8*time.Hour+20*time.Minute)
+		lat, _, _, _ := interpolateAlongShape(ptsNoDist, prevST, prevST, nextST, lastST, 8*time.Hour+10*time.Minute, 8*time.Hour, 8*time.Hour+20*time.Minute, 0)
 		if lat < 32.04 || lat > 32.07 {
 			t.Fatalf("out-of-scale fallback lat = %.5f, want ~32.054 (time fraction)", lat)
 		}
@@ -1977,7 +1984,7 @@ func TestSynthSIRI_MissingLastStopDistUnitMismatchZeroSegAndVelocityCap(t *testi
 		nextST := synthStopTime{stopID: "S2", arrival: 8*time.Hour + 2*time.Minute, shapeDist: 1000, hasDist: true}
 		lastST := synthStopTime{stopID: "S3", arrival: 8*time.Hour + 20*time.Minute, shapeDist: dNorth + dEast, hasDist: true}
 
-		lat, lon, brg, vel := interpolateAlongShape(ptsKm, prevST, prevST, nextST, lastST, 8*time.Hour+time.Minute, 8*time.Hour, 8*time.Hour+20*time.Minute)
+		lat, lon, brg, vel := interpolateAlongShape(ptsKm, prevST, prevST, nextST, lastST, 8*time.Hour+time.Minute, 8*time.Hour, 8*time.Hour+20*time.Minute, 0)
 		if lat > 32.02 || math.Abs(lon-34.80) > 1e-5 {
 			t.Fatalf("km-vs-meter mismatch piled vehicle up at (%.5f, %.5f), want ~32.0045, 34.80", lat, lon)
 		}
@@ -2001,7 +2008,7 @@ func TestSynthSIRI_MissingLastStopDistUnitMismatchZeroSegAndVelocityCap(t *testi
 		nextST := synthStopTime{arrival: 8*time.Hour + 2*time.Minute, shapeDist: 1000, hasDist: true}
 		lastST := synthStopTime{arrival: 8*time.Hour + 20*time.Minute, shapeDist: dNorth + dEast, hasDist: true}
 
-		_, _, _, vel := interpolateAlongShape(ptsNoDist, prevST, prevST, nextST, lastST, 8*time.Hour+time.Minute, 8*time.Hour, 8*time.Hour+20*time.Minute)
+		_, _, _, vel := interpolateAlongShape(ptsNoDist, prevST, prevST, nextST, lastST, 8*time.Hour+time.Minute, 8*time.Hour, 8*time.Hour+20*time.Minute, 0)
 		if vel != 0 {
 			t.Fatalf("zero-distance segment velocity = %.2f km/h, want 0", vel)
 		}
@@ -2014,7 +2021,7 @@ func TestSynthSIRI_MissingLastStopDistUnitMismatchZeroSegAndVelocityCap(t *testi
 		nextST := synthStopTime{arrival: 8*time.Hour + 5*time.Second, shapeDist: 1000, hasDist: true}
 		lastST := synthStopTime{arrival: 8*time.Hour + 20*time.Minute, shapeDist: dNorth + dEast, hasDist: true}
 
-		_, _, _, vel := interpolateAlongShape(ptsNoDist, prevST, prevST, nextST, lastST, 8*time.Hour+2*time.Second, 8*time.Hour, 8*time.Hour+20*time.Minute)
+		_, _, _, vel := interpolateAlongShape(ptsNoDist, prevST, prevST, nextST, lastST, 8*time.Hour+2*time.Second, 8*time.Hour, 8*time.Hour+20*time.Minute, 0)
 		if vel > maxSynthVelocityKmh || vel < 30 || vel > 45 {
 			t.Fatalf("capped velocity = %.2f km/h, want trip average (~36 km/h) <= %.0f", vel, maxSynthVelocityKmh)
 		}
@@ -2033,7 +2040,7 @@ func TestSynthSIRI_MissingLastStopDistUnitMismatchZeroSegAndVelocityCap(t *testi
 		midST := synthStopTime{stopID: "S2", arrival: 8*time.Hour + 2*time.Minute, departure: 8*time.Hour + 2*time.Minute, shapeDist: 1000, hasDist: true}
 		lastST := synthStopTime{stopID: "S3", arrival: 8*time.Hour + 4*time.Minute, shapeDist: 2000, hasDist: true}
 
-		lat, lon, brg, vel := interpolateAlongShape(ptsOffset, firstST, firstST, midST, lastST, 8*time.Hour+time.Minute, 8*time.Hour, 8*time.Hour+4*time.Minute)
+		lat, lon, brg, vel := interpolateAlongShape(ptsOffset, firstST, firstST, midST, lastST, 8*time.Hour+time.Minute, 8*time.Hour, 8*time.Hour+4*time.Minute, 0)
 		if math.Abs(lat-32.005) > 1e-5 || math.Abs(lon-34.80) > 1e-5 {
 			t.Fatalf("offset shape midpoint = (%.6f, %.6f), want (32.005000, 34.800000)", lat, lon)
 		}
@@ -2046,7 +2053,7 @@ func TestSynthSIRI_MissingLastStopDistUnitMismatchZeroSegAndVelocityCap(t *testi
 		}
 
 		// Second segment midpoint (08:03) should be halfway along the eastward leg (32.01, 34.805).
-		lat2, lon2, brg2, vel2 := interpolateAlongShape(ptsOffset, firstST, midST, lastST, lastST, 8*time.Hour+3*time.Minute, 8*time.Hour, 8*time.Hour+4*time.Minute)
+		lat2, lon2, brg2, vel2 := interpolateAlongShape(ptsOffset, firstST, midST, lastST, lastST, 8*time.Hour+3*time.Minute, 8*time.Hour, 8*time.Hour+4*time.Minute, 0)
 		if math.Abs(lat2-32.01) > 1e-5 || math.Abs(lon2-34.805) > 1e-5 {
 			t.Fatalf("offset shape seg2 midpoint = (%.6f, %.6f), want (32.010000, 34.805000)", lat2, lon2)
 		}
@@ -2055,6 +2062,281 @@ func TestSynthSIRI_MissingLastStopDistUnitMismatchZeroSegAndVelocityCap(t *testi
 		}
 		if vel2 < 25 || vel2 > 32 {
 			t.Errorf("seg2 velocity = %.1f km/h, want ~28.3 km/h", vel2)
+		}
+	})
+
+	t.Run("non-zero shape start with missing firstST.hasDist stays direct in shape domain", func(t *testing.T) {
+		t.Parallel()
+		d1 := haversineMeters(32.00, 34.80, 32.01, 34.80)
+		d2 := haversineMeters(32.01, 34.80, 32.01, 34.81)
+		ptsOffset := []synthShapePoint{
+			{lat: 32.00, lon: 34.80, seq: 1, cumDist: 0, dist: 1000, hasDist: true},
+			{lat: 32.01, lon: 34.80, seq: 2, cumDist: d1, dist: 2000, hasDist: true},
+			{lat: 32.01, lon: 34.81, seq: 3, cumDist: d1 + d2, dist: 3000, hasDist: true},
+		}
+		firstST := synthStopTime{stopID: "S1", departure: 8 * time.Hour, hasDist: false}
+		prevST := synthStopTime{stopID: "S2", departure: 8*time.Hour + time.Minute, shapeDist: 1500, hasDist: true}
+		nextST := synthStopTime{stopID: "S3", arrival: 8*time.Hour + 2*time.Minute, shapeDist: 2000, hasDist: true}
+		lastST := synthStopTime{stopID: "S4", arrival: 8*time.Hour + 4*time.Minute, shapeDist: 3000, hasDist: true}
+
+		// Halfway between 1500 and 2000 is 1750 -> 75% along northbound leg [1000..2000] = (32.0075, 34.80).
+		lat, lon, brg, vel := interpolateAlongShape(ptsOffset, firstST, prevST, nextST, lastST, 8*time.Hour+90*time.Second, 8*time.Hour, 8*time.Hour+4*time.Minute, 0)
+		if math.Abs(lat-32.0075) > 1e-5 || math.Abs(lon-34.80) > 1e-5 {
+			t.Fatalf("missing firstST direct mapping = (%.6f, %.6f), want (32.007500, 34.800000)", lat, lon)
+		}
+		if brg > 5 && brg < 355 {
+			t.Errorf("bearing = %.1f, want northbound (~0°), not eastbound rescaled leg", brg)
+		}
+		// 0.5*d1 (~556m) in 60s = ~33.4 km/h.
+		if vel < 30 || vel > 37 {
+			t.Errorf("velocity = %.1f km/h, want ~33.4 km/h", vel)
+		}
+
+		dwellBrg := dwellForwardBearing([]synthStopTime{firstST, prevST, nextST, lastST}, 1, map[string]synthStop{}, ptsOffset)
+		if dwellBrg > 5 && dwellBrg < 355 {
+			t.Errorf("dwellForwardBearing = %.1f, want northbound (~0°)", dwellBrg)
+		}
+	})
+
+	t.Run("non-zero shape start with missing firstST and lastST falls back to cumDist when prevDist < minD", func(t *testing.T) {
+		t.Parallel()
+		d1 := haversineMeters(32.00, 34.80, 32.01, 34.80)
+		d2 := haversineMeters(32.01, 34.80, 32.01, 34.81)
+		ptsOffset := []synthShapePoint{
+			{lat: 32.00, lon: 34.80, seq: 1, cumDist: 0, dist: 1000, hasDist: true},
+			{lat: 32.01, lon: 34.80, seq: 2, cumDist: d1, dist: 2000, hasDist: true},
+			{lat: 32.01, lon: 34.81, seq: 3, cumDist: d1 + d2, dist: 3000, hasDist: true},
+		}
+		firstST := synthStopTime{stopID: "S1", departure: 8 * time.Hour, hasDist: false}
+		prevST := synthStopTime{stopID: "S2", departure: 8*time.Hour + time.Minute, shapeDist: 500, hasDist: true}
+		nextST := synthStopTime{stopID: "S3", arrival: 8*time.Hour + 2*time.Minute, shapeDist: 1200, hasDist: true}
+		lastST := synthStopTime{stopID: "S4", arrival: 8*time.Hour + 4*time.Minute, hasDist: false}
+
+		// 0-based [500..1200] must not squash onto [1000..1200]; midpoint is 850m along cumDist (~76.4% of d1).
+		lat, lon, brg, vel := interpolateAlongShape(ptsOffset, firstST, prevST, nextST, lastST, 8*time.Hour+90*time.Second, 8*time.Hour, 8*time.Hour+4*time.Minute, 0)
+		wantLat := 32.00 + (850.0/d1)*0.01
+		if math.Abs(lat-wantLat) > 1e-4 || math.Abs(lon-34.80) > 1e-5 {
+			t.Fatalf("cumDist fallback position = (%.6f, %.6f), want (~%.6f, 34.800000)", lat, lon, wantLat)
+		}
+		if brg > 5 && brg < 355 {
+			t.Errorf("bearing = %.1f, want northbound (~0°)", brg)
+		}
+		// 700m in 60s = 42.0 km/h (not squashed ~13.3 km/h).
+		if vel < 40 || vel > 44 {
+			t.Errorf("velocity = %.1f km/h, want ~42.0 km/h", vel)
+		}
+	})
+}
+
+func TestSynthSIRI_ShortTurnSharedShapePreservesPositionAndVelocity(t *testing.T) {
+	t.Parallel()
+
+	// Straight northbound 20 km shape: 32.0000 -> 32.1800 deg latitude (~20,015 m).
+	// Each 0.009 deg latitude is ~1,000.75 m.
+	const (
+		baseLat = 32.0000
+		baseLon = 34.8000
+		endLat  = 32.1800
+	)
+	totalMeters := haversineMeters(baseLat, baseLon, endLat, baseLon)
+	latAtMeters := func(m float64) float64 {
+		return baseLat + (m/totalMeters)*(endLat-baseLat)
+	}
+
+	ptsWithDist := []synthShapePoint{
+		{lat: baseLat, lon: baseLon, seq: 1, cumDist: 0, dist: 0, hasDist: true},
+		{lat: endLat, lon: baseLon, seq: 2, cumDist: totalMeters, dist: totalMeters, hasDist: true},
+	}
+	ptsCumOnly := []synthShapePoint{
+		{lat: baseLat, lon: baseLon, seq: 1, cumDist: 0},
+		{lat: endLat, lon: baseLon, seq: 2, cumDist: totalMeters},
+	}
+
+	shortTurnCases := []struct {
+		name         string
+		startM       float64
+		endM         float64
+		midM         float64
+		durationMin  time.Duration
+		wantVelLow   float64
+		wantVelHigh  float64
+		pts          []synthShapePoint
+		useShapeDist bool
+	}{
+		{
+			name:         "shapeDist short-turn 0..8000m (40% of 20km shape)",
+			startM:       0,
+			endM:         8000,
+			midM:         4000,
+			durationMin:  16 * time.Minute, // 8000m / 16m = 30 km/h (rescaling would inflate to 75 km/h)
+			wantVelLow:   28,
+			wantVelHigh:  32,
+			pts:          ptsWithDist,
+			useShapeDist: true,
+		},
+		{
+			name:         "shapeDist interior short-turn 5000..11000m (30% of 20km shape)",
+			startM:       5000,
+			endM:         11000,
+			midM:         8000,
+			durationMin:  12 * time.Minute, // 6000m / 12m = 30 km/h (rescaling would inflate to 100 km/h)
+			wantVelLow:   28,
+			wantVelHigh:  32,
+			pts:          ptsWithDist,
+			useShapeDist: true,
+		},
+		{
+			name:         "cumDist short-turn 0..8000m (40% of 20km shape)",
+			startM:       0,
+			endM:         8000,
+			midM:         4000,
+			durationMin:  16 * time.Minute,
+			wantVelLow:   28,
+			wantVelHigh:  32,
+			pts:          ptsCumOnly,
+			useShapeDist: false,
+		},
+		{
+			name:         "cumDist interior short-turn 2000..8000m (30% of 20km shape)",
+			startM:       2000,
+			endM:         8000,
+			midM:         5000,
+			durationMin:  12 * time.Minute,
+			wantVelLow:   28,
+			wantVelHigh:  32,
+			pts:          ptsCumOnly,
+			useShapeDist: false,
+		},
+	}
+
+	for _, tc := range shortTurnCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			stops := map[string]synthStop{
+				"S1": {stopID: "S1", lat: latAtMeters(tc.startM), lon: baseLon},
+				"S2": {stopID: "S2", lat: latAtMeters(tc.endM), lon: baseLon},
+			}
+			firstST := synthStopTime{stopID: "S1", departure: 8 * time.Hour, shapeDist: tc.startM, hasDist: true}
+			lastST := synthStopTime{stopID: "S2", arrival: 8*time.Hour + tc.durationMin, shapeDist: tc.endM, hasDist: true}
+			stList := []synthStopTime{firstST, lastST}
+			tripHav := tripHaversineMeters(stList, stops)
+
+			if tc.useShapeDist {
+				mapper, ok := newShapeDistMapper(tc.pts, firstST.shapeDist, lastST.shapeDist, firstST, lastST, tripHav)
+				if !ok || !mapper.direct {
+					t.Fatalf("newShapeDistMapper() = (%+v, %v), want direct=true", mapper, ok)
+				}
+			}
+
+			lat, lon, _, vel := interpolateAlongShape(
+				tc.pts, firstST, firstST, lastST, lastST,
+				8*time.Hour+tc.durationMin/2, 8*time.Hour, 8*time.Hour+tc.durationMin,
+				tripHav,
+			)
+			wantLat := latAtMeters(tc.midM)
+			if math.Abs(lat-wantLat) > 1e-4 || math.Abs(lon-baseLon) > 1e-5 {
+				t.Fatalf("position = (%.6f, %.6f), want (%.6f, %.6f)", lat, lon, wantLat, baseLon)
+			}
+			if vel < tc.wantVelLow || vel > tc.wantVelHigh {
+				t.Fatalf("velocity = %.1f km/h, want [%.0f, %.0f] km/h", vel, tc.wantVelLow, tc.wantVelHigh)
+			}
+		})
+	}
+
+	t.Run("unit mismatch km stop_times on meter shape still rescales for both mappers", func(t *testing.T) {
+		t.Parallel()
+		stops := map[string]synthStop{
+			"S1": {stopID: "S1", lat: baseLat, lon: baseLon},
+			"S2": {stopID: "S2", lat: endLat, lon: baseLon},
+		}
+		totalKm := totalMeters / 1000.0
+		firstST := synthStopTime{stopID: "S1", departure: 8 * time.Hour, shapeDist: 0, hasDist: true}
+		lastST := synthStopTime{stopID: "S2", arrival: 8*time.Hour + 40*time.Minute, shapeDist: totalKm, hasDist: true}
+		tripHav := tripHaversineMeters([]synthStopTime{firstST, lastST}, stops)
+		wantMidLat := latAtMeters(totalMeters / 2)
+
+		for _, pts := range [][]synthShapePoint{ptsWithDist, ptsCumOnly} {
+			lat, lon, _, vel := interpolateAlongShape(
+				pts, firstST, firstST, lastST, lastST,
+				8*time.Hour+20*time.Minute, 8*time.Hour, 8*time.Hour+40*time.Minute,
+				tripHav,
+			)
+			if math.Abs(lat-wantMidLat) > 1e-4 || math.Abs(lon-baseLon) > 1e-5 {
+				t.Fatalf("km-on-meter rescaled position = (%.6f, %.6f), want (%.6f, %.6f)", lat, lon, wantMidLat, baseLon)
+			}
+			// ~20 km in 40 min = ~30 km/h.
+			if vel < 28 || vel > 32 {
+				t.Fatalf("km-on-meter rescaled velocity = %.1f km/h, want ~30 km/h", vel)
+			}
+		}
+	})
+
+	t.Run("unit mismatch normalized 0..100 stop_times on 0..1000 shape rescales", func(t *testing.T) {
+		t.Parallel()
+		ptsNorm := []synthShapePoint{
+			{lat: baseLat, lon: baseLon, seq: 1, cumDist: 0, dist: 0, hasDist: true},
+			{lat: endLat, lon: baseLon, seq: 2, cumDist: totalMeters, dist: 1000, hasDist: true},
+		}
+		stops := map[string]synthStop{
+			"S1": {stopID: "S1", lat: baseLat, lon: baseLon},
+			"S2": {stopID: "S2", lat: endLat, lon: baseLon},
+		}
+		firstST := synthStopTime{stopID: "S1", departure: 8 * time.Hour, shapeDist: 0, hasDist: true}
+		lastST := synthStopTime{stopID: "S2", arrival: 8*time.Hour + 40*time.Minute, shapeDist: 100, hasDist: true}
+		tripHav := tripHaversineMeters([]synthStopTime{firstST, lastST}, stops)
+
+		lat, _, _, vel := interpolateAlongShape(
+			ptsNorm, firstST, firstST, lastST, lastST,
+			8*time.Hour+20*time.Minute, 8*time.Hour, 8*time.Hour+40*time.Minute,
+			tripHav,
+		)
+		wantMidLat := latAtMeters(totalMeters / 2)
+		if math.Abs(lat-wantMidLat) > 1e-4 {
+			t.Fatalf("normalized rescaled lat = %.6f, want %.6f", lat, wantMidLat)
+		}
+		if vel < 28 || vel > 32 {
+			t.Fatalf("normalized rescaled velocity = %.1f km/h, want ~30 km/h", vel)
+		}
+	})
+
+	t.Run("end-to-end GenerateSyntheticSIRI keeps short-turn on segment", func(t *testing.T) {
+		t.Parallel()
+		loc, err := time.LoadLocation("Asia/Jerusalem")
+		if err != nil {
+			t.Fatalf("load Asia/Jerusalem: %v", err)
+		}
+		s1Lat := latAtMeters(5000)
+		s2Lat := latAtMeters(11000)
+		gtfsZip := writeZipFile(t, map[string][]byte{
+			"routes.txt": []byte("route_id,agency_id,route_type\nR1,3,3\n"),
+			"calendar.txt": []byte("service_id,monday,tuesday,wednesday,thursday,friday,saturday,sunday,start_date,end_date\n" +
+				"SVC,1,1,1,1,1,1,1,20260301,20260331\n"),
+			"trips.txt": []byte("route_id,service_id,trip_id,shape_id\nR1,SVC,T-SHORT,SH-FULL\n"),
+			"stops.txt": []byte(fmt.Sprintf("stop_id,stop_code,stop_lat,stop_lon\nS1,1001,%.6f,%.6f\nS2,1002,%.6f,%.6f\n", s1Lat, baseLon, s2Lat, baseLon)),
+			"stop_times.txt": []byte("trip_id,arrival_time,departure_time,stop_id,stop_sequence,shape_dist_traveled\n" +
+				"T-SHORT,08:00:00,08:00:00,S1,1,5000\n" +
+				"T-SHORT,08:12:00,08:12:00,S2,2,11000\n"),
+			"shapes.txt": []byte(fmt.Sprintf("shape_id,shape_pt_lat,shape_pt_lon,shape_pt_sequence,shape_dist_traveled\nSH-FULL,%.6f,%.6f,1,0\nSH-FULL,%.6f,%.6f,2,%.2f\n", baseLat, baseLon, endLat, baseLon, totalMeters)),
+		})
+
+		raw, _, err := GenerateSyntheticSIRI(gtfsZip, SynthOptions{
+			TargetTime: time.Date(2026, time.March, 25, 8, 6, 0, 0, loc),
+			MaxTrips:   10,
+			Seed:       1,
+		})
+		if err != nil {
+			t.Fatalf("GenerateSyntheticSIRI() error = %v", err)
+		}
+		visits, err := siri.ParseJSONVisits(bytes.NewReader(raw))
+		if err != nil || len(visits) != 1 {
+			t.Fatalf("ParseJSONVisits() = (%+v, %v)", visits, err)
+		}
+		wantMidLat := latAtMeters(8000)
+		if math.Abs(visits[0].Lat-wantMidLat) > 1e-4 {
+			t.Errorf("short-turn Lat = %.6f, want %.6f", visits[0].Lat, wantMidLat)
+		}
+		if visits[0].Velocity < 28 || visits[0].Velocity > 32 {
+			t.Errorf("short-turn Velocity = %.1f km/h, want ~30 km/h", visits[0].Velocity)
 		}
 	})
 }
@@ -2184,7 +2466,7 @@ func TestGenerateSyntheticSIRI_TwoPassSkipsOutOfWindowShapesBearingWrapAndNormal
 		t.Fatalf("load Asia/Jerusalem: %v", err)
 	}
 
-	// Verify bearing rounding normalization never emits "360.0".
+	// Verify bearing rounding normalization never emits "360.0" and handles non-finite inputs safely.
 	if got := formatSIRIBearing(359.96); got != "0.0" {
 		t.Fatalf("formatSIRIBearing(359.96) = %q, want 0.0", got)
 	}
@@ -2193,6 +2475,11 @@ func TestGenerateSyntheticSIRI_TwoPassSkipsOutOfWindowShapesBearingWrapAndNormal
 	}
 	if got := formatSIRIBearing(-0.01); got != "0.0" {
 		t.Fatalf("formatSIRIBearing(-0.01) = %q, want 0.0", got)
+	}
+	for _, nonFinite := range []float64{math.NaN(), math.Inf(1), math.Inf(-1)} {
+		if got := formatSIRIBearing(nonFinite); got != "0.0" {
+			t.Fatalf("formatSIRIBearing(%v) = %q, want 0.0", nonFinite, got)
+		}
 	}
 
 	// T-IN-WINDOW runs 08:00-09:00 with a bearing ~359.98 deg (rounds to 360.0 -> must emit "0.0").
@@ -2256,5 +2543,761 @@ func TestGenerateSyntheticSIRI_TwoPassSkipsOutOfWindowShapesBearingWrapAndNormal
 		nightSummary.ActiveServiceDates[0] != "2026-03-24" ||
 		nightSummary.ActiveServiceDates[1] != "2026-03-25" {
 		t.Fatalf("ActiveServiceDates on normal night = %v, want [2026-03-24 2026-03-25]", nightSummary.ActiveServiceDates)
+	}
+
+	// Huge JitterSec must be rejected cleanly instead of overflowing 2*JitterSec+1.
+	for _, badJitter := range []int{MaxSynthJitterSec + 1, math.MaxInt} {
+		if _, _, jitterErr := GenerateSyntheticSIRI(gtfsZip, SynthOptions{
+			TargetTime: time.Date(2026, time.March, 25, 8, 30, 0, 0, loc),
+			MaxTrips:   10,
+			JitterSec:  badJitter,
+		}); jitterErr == nil {
+			t.Errorf("GenerateSyntheticSIRI(JitterSec=%d) = nil, want error", badJitter)
+		}
+	}
+}
+
+func TestDwellForwardBearing_InteriorCornerUsesForwardHeading(t *testing.T) {
+	t.Parallel()
+
+	// L-shaped route: north from (32.00, 34.80) -> (32.01, 34.80), then east -> (32.01, 34.81).
+	// Dwelling at the interior corner stop (idx 1) must report eastbound (~90°), not northbound (~0°).
+	dNorth := haversineMeters(32.00, 34.80, 32.01, 34.80)
+	dEast := haversineMeters(32.01, 34.80, 32.01, 34.81)
+
+	stList := []synthStopTime{
+		{stopID: "S1", departure: 8 * time.Hour, shapeDist: 0, hasDist: true},
+		{stopID: "S2", arrival: 8*time.Hour + 5*time.Minute, departure: 8*time.Hour + 7*time.Minute, shapeDist: dNorth, hasDist: true},
+		{stopID: "S3", arrival: 8*time.Hour + 12*time.Minute, shapeDist: dNorth + dEast, hasDist: true},
+	}
+
+	ptsWithDist := []synthShapePoint{
+		{lat: 32.00, lon: 34.80, seq: 1, cumDist: 0, dist: 0, hasDist: true},
+		{lat: 32.01, lon: 34.80, seq: 2, cumDist: dNorth, dist: dNorth, hasDist: true},
+		{lat: 32.01, lon: 34.81, seq: 3, cumDist: dNorth + dEast, dist: dNorth + dEast, hasDist: true},
+	}
+	brgDist := dwellForwardBearing(stList, 1, map[string]synthStop{}, ptsWithDist)
+	if brgDist < 85 || brgDist > 95 {
+		t.Errorf("dwellForwardBearing(shapeDist interior corner) = %.1f°, want eastbound (~90°)", brgDist)
+	}
+	// Terminus dwell must stay in bounds and report the incoming leg heading (~90°).
+	brgTerm := dwellForwardBearing(stList, 2, map[string]synthStop{}, ptsWithDist)
+	if brgTerm < 85 || brgTerm > 95 {
+		t.Errorf("dwellForwardBearing(shapeDist terminus) = %.1f°, want eastbound (~90°)", brgTerm)
+	}
+
+	ptsCumOnly := []synthShapePoint{
+		{lat: 32.00, lon: 34.80, seq: 1, cumDist: 0},
+		{lat: 32.01, lon: 34.80, seq: 2, cumDist: dNorth},
+		{lat: 32.01, lon: 34.81, seq: 3, cumDist: dNorth + dEast},
+	}
+	brgCum := dwellForwardBearing(stList, 1, map[string]synthStop{}, ptsCumOnly)
+	if brgCum < 85 || brgCum > 95 {
+		t.Errorf("dwellForwardBearing(cumDist interior corner) = %.1f°, want eastbound (~90°)", brgCum)
+	}
+}
+
+func TestGenerateSyntheticSIRI_FallBack25HourDSTAndJitterDeterminism(t *testing.T) {
+	t.Parallel()
+
+	loc, err := time.LoadLocation("Asia/Jerusalem")
+	if err != nil {
+		t.Fatalf("load Asia/Jerusalem: %v", err)
+	}
+
+	// Israel 2026 fall-back DST is Sunday 2026-10-25 (25-hour day; 02:00+03:00 -> 01:00+02:00).
+	// local_noon(2026-10-25) - 12h = 2026-10-24T22:00:00Z = 2026-10-25T01:00:00+03:00.
+	// local_noon(2026-10-24) - 12h = 2026-10-23T21:00:00Z = 2026-10-24T00:00:00+03:00.
+	gtfsZip := writeZipFile(t, map[string][]byte{
+		"routes.txt": []byte("route_id,agency_id,route_type\nR1,3,3\n"),
+		"calendar.txt": []byte("service_id,monday,tuesday,wednesday,thursday,friday,saturday,sunday,start_date,end_date\n" +
+			"SVC-SAT,0,0,0,0,0,1,0,20261001,20261031\n" +
+			"SVC-SUN,0,0,0,0,0,0,1,20261001,20261031\n"),
+		"trips.txt": []byte("route_id,service_id,trip_id,shape_id\n" +
+			"R1,SVC-SAT,T-SAT-POST,SH1\n" +
+			"R1,SVC-SUN,T-SUN-00,SH1\n" +
+			"R1,SVC-SUN,T-SUN-01,SH1\n" +
+			"R1,SVC-SUN,T-DAY,SH1\n"),
+		"stops.txt": []byte("stop_id,stop_code,stop_lat,stop_lon\n" +
+			"S1,1001,32.0000,34.8000\n" +
+			"S2,1002,32.1000,34.8000\n"),
+		"stop_times.txt": []byte("trip_id,arrival_time,departure_time,stop_id,stop_sequence\n" +
+			"T-SAT-POST,24:00:00,24:00:00,S1,1\n" +
+			"T-SAT-POST,25:00:00,25:00:00,S2,2\n" +
+			"T-SUN-00,00:00:00,00:00:00,S1,1\n" +
+			"T-SUN-00,01:00:00,01:00:00,S2,2\n" +
+			"T-SUN-01,01:00:00,01:00:00,S1,1\n" +
+			"T-SUN-01,02:00:00,02:00:00,S2,2\n" +
+			"T-DAY,10:00:00,10:00:00,S1,1\n" +
+			"T-DAY,10:10:00,10:10:00,S2,2\n"),
+		"shapes.txt": []byte("shape_id,shape_pt_lat,shape_pt_lon,shape_pt_sequence\n" +
+			"SH1,32.0000,34.8000,1\n" +
+			"SH1,32.1000,34.8000,2\n"),
+	})
+
+	dstCases := []struct {
+		name      string
+		rfc3339   string
+		wantTrip  string
+		wantDate  string
+		wantDepZC time.Time
+	}{
+		{
+			name:      "00:30+03:00 evaluates Saturday 24:00-25:00 post-midnight trip",
+			rfc3339:   "2026-10-25T00:30:00+03:00",
+			wantTrip:  "T-SAT-POST",
+			wantDate:  "2026-10-24",
+			wantDepZC: time.Date(2026, time.October, 24, 21, 0, 0, 0, time.UTC),
+		},
+		{
+			name:      "01:30+03:00 (first 01:30) evaluates Sunday 00:00-01:00 anchored to noon-12h",
+			rfc3339:   "2026-10-25T01:30:00+03:00",
+			wantTrip:  "T-SUN-00",
+			wantDate:  "2026-10-25",
+			wantDepZC: time.Date(2026, time.October, 24, 22, 0, 0, 0, time.UTC),
+		},
+		{
+			name:      "01:30+02:00 (second 01:30 after fall-back) evaluates Sunday 01:00-02:00",
+			rfc3339:   "2026-10-25T01:30:00+02:00",
+			wantTrip:  "T-SUN-01",
+			wantDate:  "2026-10-25",
+			wantDepZC: time.Date(2026, time.October, 24, 23, 0, 0, 0, time.UTC),
+		},
+	}
+
+	for _, tc := range dstCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			target, parseErr := time.Parse(time.RFC3339, tc.rfc3339)
+			if parseErr != nil {
+				t.Fatalf("time.Parse(%q) error = %v", tc.rfc3339, parseErr)
+			}
+			raw, _, genErr := GenerateSyntheticSIRI(gtfsZip, SynthOptions{
+				TargetTime: target.In(loc),
+				MaxTrips:   10,
+				Seed:       1,
+			})
+			if genErr != nil {
+				t.Fatalf("GenerateSyntheticSIRI() error = %v", genErr)
+			}
+			visits, visitErr := siri.ParseJSONVisits(bytes.NewReader(raw))
+			if visitErr != nil {
+				t.Fatalf("ParseJSONVisits() error = %v", visitErr)
+			}
+			if len(visits) != 1 {
+				t.Fatalf("len(visits) = %d, want 1 (%+v)", len(visits), visits)
+			}
+			v := visits[0]
+			if v.DatedVehicleJourneyRef != tc.wantTrip || v.DataFrameRef != tc.wantDate {
+				t.Fatalf("got trip=%q date=%q, want trip=%q date=%q", v.DatedVehicleJourneyRef, v.DataFrameRef, tc.wantTrip, tc.wantDate)
+			}
+			gotDep, depErr := time.Parse(time.RFC3339, v.OriginAimedDepartureTime)
+			if depErr != nil {
+				t.Fatalf("parse OriginAimedDepartureTime %q: %v", v.OriginAimedDepartureTime, depErr)
+			}
+			if !gotDep.Equal(tc.wantDepZC) {
+				t.Errorf("OriginAimedDepartureTime = %s, want %s", gotDep.UTC(), tc.wantDepZC)
+			}
+			// Halfway through each 1-hour trip -> lat ~32.05.
+			if math.Abs(v.Lat-32.05) > 1e-4 {
+				t.Errorf("Lat = %.6f, want ~32.050000", v.Lat)
+			}
+		})
+	}
+
+	t.Run("JitterSec determinism cross-seed variation and endpoint clamping", func(t *testing.T) {
+		t.Parallel()
+		dayTarget := time.Date(2026, time.October, 25, 10, 5, 0, 0, loc)
+
+		rawA1, _, err := GenerateSyntheticSIRI(gtfsZip, SynthOptions{
+			TargetTime: dayTarget,
+			MaxTrips:   10,
+			Seed:       123,
+			JitterSec:  120,
+		})
+		if err != nil {
+			t.Fatalf("GenerateSyntheticSIRI(seed=123 #1): %v", err)
+		}
+		rawA2, _, err := GenerateSyntheticSIRI(gtfsZip, SynthOptions{
+			TargetTime: dayTarget,
+			MaxTrips:   10,
+			Seed:       123,
+			JitterSec:  120,
+		})
+		if err != nil {
+			t.Fatalf("GenerateSyntheticSIRI(seed=123 #2): %v", err)
+		}
+		if !bytes.Equal(rawA1, rawA2) {
+			t.Fatal("same Seed + JitterSec produced non-deterministic output")
+		}
+
+		// Cross-seed variation across multiple seeds.
+		distinctLats := make(map[float64]struct{})
+		for seed := int64(1); seed <= 8; seed++ {
+			raw, _, seedErr := GenerateSyntheticSIRI(gtfsZip, SynthOptions{
+				TargetTime: dayTarget,
+				MaxTrips:   10,
+				Seed:       seed,
+				JitterSec:  180,
+			})
+			if seedErr != nil {
+				t.Fatalf("GenerateSyntheticSIRI(seed=%d): %v", seed, seedErr)
+			}
+			visits, visitErr := siri.ParseJSONVisits(bytes.NewReader(raw))
+			if visitErr != nil || len(visits) != 1 {
+				t.Fatalf("seed=%d visits=%+v err=%v", seed, visits, visitErr)
+			}
+			distinctLats[visits[0].Lat] = struct{}{}
+		}
+		if len(distinctLats) < 2 {
+			t.Fatalf("expected cross-seed variation with JitterSec > 0, got distinct lats: %v", distinctLats)
+		}
+
+		// Large JitterSec (3600s on a 600s trip) must clamp effectiveOffset to [firstDep, lastArr].
+		for seed := int64(1); seed <= 10; seed++ {
+			raw, _, clampErr := GenerateSyntheticSIRI(gtfsZip, SynthOptions{
+				TargetTime: dayTarget,
+				MaxTrips:   10,
+				Seed:       seed,
+				JitterSec:  3600,
+			})
+			if clampErr != nil {
+				t.Fatalf("GenerateSyntheticSIRI(large jitter seed=%d): %v", seed, clampErr)
+			}
+			visits, visitErr := siri.ParseJSONVisits(bytes.NewReader(raw))
+			if visitErr != nil || len(visits) != 1 {
+				t.Fatalf("large jitter seed=%d visits=%+v err=%v", seed, visits, visitErr)
+			}
+			if visits[0].Lat < 32.0-1e-6 || visits[0].Lat > 32.1+1e-6 {
+				t.Errorf("seed=%d jittered Lat=%.6f escaped clamped trip bounds [32.0, 32.1]", seed, visits[0].Lat)
+			}
+		}
+	})
+}
+
+func TestRunAudits_PropagateContextCancellationAndRejectPortOnlyHTTPSProbe(t *testing.T) {
+	t.Parallel()
+
+	t.Run("RunWireAudit propagates context.Canceled between probes and rejects port-only HTTPS URL", func(t *testing.T) {
+		t.Parallel()
+
+		ctx, cancel := context.WithCancel(t.Context())
+		var soapCalled atomic.Bool
+
+		jsonSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			cancel()
+			w.Header().Set("Content-Type", "application/json")
+			if _, err := w.Write([]byte(`{"Siri":{"ServiceDelivery":{"Status":true,"StopMonitoringDelivery":[]}}}`)); err != nil {
+				t.Errorf("write json: %v", err)
+			}
+		}))
+		defer jsonSrv.Close()
+
+		soapSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			soapCalled.Store(true)
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer soapSrv.Close()
+
+		client := newTestUpstreamClient(t, jsonSrv.URL, soapSrv.URL)
+		jsonTr, err := siri.NewJSONGetTransport(client, jsonSrv.URL, "k")
+		if err != nil {
+			t.Fatalf("NewJSONGetTransport: %v", err)
+		}
+		soapTr, err := siri.NewSOAPTransport(client, soapSrv.URL, "k", "")
+		if err != nil {
+			t.Fatalf("NewSOAPTransport: %v", err)
+		}
+
+		_, runErr := RunWireAudit(ctx, WireAuditOptions{
+			JSONTransport: jsonTr,
+			SOAPTransport: soapTr,
+		})
+		if !errors.Is(runErr, context.Canceled) {
+			t.Fatalf("RunWireAudit(canceled) err = %v, want context.Canceled", runErr)
+		}
+		if soapCalled.Load() {
+			t.Fatal("SOAP probe executed after context was canceled")
+		}
+
+		// Port-only HTTPS probe URL must fail cleanly without dialing.
+		okSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			if _, writeErr := w.Write([]byte(`{"Siri":{"ServiceDelivery":{"Status":true,"StopMonitoringDelivery":[]}}}`)); writeErr != nil {
+				t.Errorf("write json: %v", writeErr)
+			}
+		}))
+		defer okSrv.Close()
+
+		okClient := newTestUpstreamClient(t, okSrv.URL)
+		okTr, err := siri.NewJSONGetTransport(okClient, okSrv.URL, "k")
+		if err != nil {
+			t.Fatalf("NewJSONGetTransport: %v", err)
+		}
+		rep, repErr := RunWireAudit(t.Context(), WireAuditOptions{
+			JSONTransport: okTr,
+			HTTPSProbeURL: "https://:8443/health",
+			ProbeClient:   okClient,
+		})
+		if repErr != nil {
+			t.Fatalf("RunWireAudit(port-only probe) unexpected err: %v", repErr)
+		}
+		if rep.HTTPSProbeOK || !strings.Contains(rep.HTTPSProbeError, "host") {
+			t.Fatalf("port-only HTTPSProbe = ok:%v err:%q, want false with host error", rep.HTTPSProbeOK, rep.HTTPSProbeError)
+		}
+	})
+
+	t.Run("RunGTFSAudit propagates context.Canceled", func(t *testing.T) {
+		t.Parallel()
+
+		ctx, cancel := context.WithCancel(t.Context())
+		var attemptsSeen atomic.Int32
+		primarySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			attemptsSeen.Add(1)
+			cancel()
+			w.Header().Set("ETag", `"v1"`)
+			if _, err := w.Write([]byte("zip")); err != nil {
+				t.Errorf("write gtfs: %v", err)
+			}
+		}))
+		defer primarySrv.Close()
+
+		client := newTestUpstreamClient(t, primarySrv.URL)
+		_, runErr := RunGTFSAudit(ctx, GTFSAuditConfig{
+			PrimaryURL: primarySrv.URL,
+			Attempts:   3,
+		}, client, nil)
+		if !errors.Is(runErr, context.Canceled) {
+			t.Fatalf("RunGTFSAudit(canceled) err = %v, want context.Canceled", runErr)
+		}
+		if got := attemptsSeen.Load(); got != 1 {
+			t.Fatalf("attemptsSeen = %d, want 1 after cancel", got)
+		}
+	})
+}
+
+func TestRailProbeReport_FormatMarkdownIncludesErrors(t *testing.T) {
+	t.Parallel()
+
+	cleanMD := (RailProbeReport{StationsProbed: 2, Passes: 1}).FormatMarkdown()
+	if strings.Contains(cleanMD, "### Errors") {
+		t.Errorf("clean report should not render Errors section:\n%s", cleanMD)
+	}
+
+	errReport := RailProbeReport{
+		StationsProbed: 3,
+		Passes:         1,
+		ErrorCount:     5,
+		Errors: []string{
+			"pass=0 stop=3700: HTTP 503",
+			"pass=0 stop=680: i/o timeout",
+		},
+	}
+	md := errReport.FormatMarkdown()
+	if !strings.Contains(md, "### Errors") {
+		t.Fatalf("expected Errors section in Markdown:\n%s", md)
+	}
+	for _, want := range []string{"pass=0 stop=3700: HTTP 503", "pass=0 stop=680: i/o timeout", "3"} {
+		if !strings.Contains(md, want) {
+			t.Errorf("Markdown output missing %q:\n%s", want, md)
+		}
+	}
+}
+
+type trackingTransport struct {
+	name        string
+	contentType string
+	body        []byte
+	bytesRead   *atomic.Int64
+}
+
+func (t *trackingTransport) Name() string { return t.name }
+
+func (t *trackingTransport) makeResp() siri.StreamResponse {
+	r := &atomicCountingReader{r: bytes.NewReader(t.body), total: t.bytesRead}
+	return siri.StreamResponse{
+		Body:        io.NopCloser(r),
+		ContentType: t.contentType,
+		StatusCode:  http.StatusOK,
+		FetchedAt:   time.Now().UTC(),
+	}
+}
+
+func (t *trackingTransport) FetchAllActiveTrips(_ context.Context) (siri.StreamResponse, error) {
+	return t.makeResp(), nil
+}
+
+func (t *trackingTransport) FetchStopMonitoring(_ context.Context, _ string) (siri.StreamResponse, error) {
+	return t.makeResp(), nil
+}
+
+type atomicCountingReader struct {
+	r     io.Reader
+	total *atomic.Int64
+}
+
+func (a *atomicCountingReader) Read(p []byte) (int, error) {
+	n, err := a.r.Read(p)
+	a.total.Add(int64(n))
+	return n, err
+}
+
+func TestSIRIProbeParseFailures_BoundBodyDrain(t *testing.T) {
+	t.Parallel()
+
+	const trailingSize = 512 << 10
+	const maxAllowedRead = 64 << 10
+	malformedJSON := append([]byte("not-valid-json{"), bytes.Repeat([]byte("x"), trailingSize)...)
+	malformedSOAP := append([]byte("<soap:Envelope><broken<<bad>"), bytes.Repeat([]byte("y"), trailingSize)...)
+
+	t.Run("wire audit JSON and SOAP parse failures bound drain", func(t *testing.T) {
+		t.Parallel()
+
+		var jsonRead, soapRead atomic.Int64
+		jsonTr := &trackingTransport{name: "json_get", contentType: "application/json", body: malformedJSON, bytesRead: &jsonRead}
+		soapTr := &trackingTransport{name: "soap", contentType: "text/xml", body: malformedSOAP, bytesRead: &soapRead}
+
+		report, err := RunWireAudit(t.Context(), WireAuditOptions{
+			JSONTransport: jsonTr,
+			SOAPTransport: soapTr,
+		})
+		if err != nil {
+			t.Fatalf("RunWireAudit() error = %v", err)
+		}
+		if report.JSONGetOK || report.JSONError == "" {
+			t.Fatalf("expected JSON parse failure, got ok=%v err=%q", report.JSONGetOK, report.JSONError)
+		}
+		if report.SOAPAllActiveTripsSupported || report.SOAPError == "" {
+			t.Fatalf("expected SOAP parse failure, got supported=%v err=%q", report.SOAPAllActiveTripsSupported, report.SOAPError)
+		}
+		if got := jsonRead.Load(); got > maxAllowedRead {
+			t.Errorf("wire-audit JSON parse failure drained %d bytes, want <= %d", got, maxAllowedRead)
+		}
+		if got := soapRead.Load(); got > maxAllowedRead {
+			t.Errorf("wire-audit SOAP parse failure drained %d bytes, want <= %d", got, maxAllowedRead)
+		}
+	})
+
+	t.Run("coverage audit parse failure bounds drain", func(t *testing.T) {
+		t.Parallel()
+
+		gtfsZip := writeZipFile(t, map[string][]byte{
+			"routes.txt": []byte("route_id,route_type\nR1,3\n"),
+		})
+		var covRead atomic.Int64
+		tr := &trackingTransport{name: "json_get", contentType: "application/json", body: malformedJSON, bytesRead: &covRead}
+
+		if _, err := RunCoverageAudit(t.Context(), tr, gtfsZip); err == nil {
+			t.Fatal("RunCoverageAudit() = nil, want parse error")
+		}
+		if got := covRead.Load(); got > maxAllowedRead {
+			t.Errorf("coverage-audit parse failure drained %d bytes, want <= %d", got, maxAllowedRead)
+		}
+	})
+
+	t.Run("rail probe parse failure bounds drain", func(t *testing.T) {
+		t.Parallel()
+
+		var railRead atomic.Int64
+		tr := &trackingTransport{name: "json_get", contentType: "application/json", body: malformedJSON, bytesRead: &railRead}
+		stations := []gtfs.RailStation{{StopID: "S1", StopCode: "3700"}}
+
+		report, err := RunRailProbe(t.Context(), tr, stations, RailProbeOptions{
+			Window: 2 * time.Second,
+			Passes: 1,
+		})
+		if err != nil {
+			t.Fatalf("RunRailProbe() error = %v", err)
+		}
+		if report.ErrorCount != 1 {
+			t.Fatalf("ErrorCount = %d, want 1", report.ErrorCount)
+		}
+		if got := railRead.Load(); got > maxAllowedRead {
+			t.Errorf("rail-probe parse failure drained %d bytes, want <= %d", got, maxAllowedRead)
+		}
+	})
+}
+
+func countUnescapedPipes(line string) int {
+	count := 0
+	for i := range len(line) {
+		if line[i] == '|' && (i == 0 || line[i-1] != '\\') {
+			count++
+		}
+	}
+	return count
+}
+
+func assertValidMarkdownTables(t *testing.T, md string) {
+	t.Helper()
+	var expectedPipes int
+	for line := range strings.SplitSeq(md, "\n") {
+		if strings.HasPrefix(line, "|") {
+			if !strings.HasSuffix(line, "|") {
+				t.Errorf("markdown table row was split or malformed: %q", line)
+			}
+			pipes := countUnescapedPipes(line)
+			if expectedPipes == 0 {
+				expectedPipes = pipes
+			} else if pipes != expectedPipes {
+				t.Errorf("markdown table row has %d unescaped '|' (want %d): %q", pipes, expectedPipes, line)
+			}
+		} else {
+			expectedPipes = 0
+		}
+	}
+}
+
+func TestFormatMarkdown_SanitizesMultilineAndPipeErrorCells(t *testing.T) {
+	t.Parallel()
+
+	wireMD := (WireAuditReport{
+		SOAPAttempted:       true,
+		HTTPSProbeAttempted: true,
+		ContentEncoding:     "gzip\n|bad",
+		JSONError:           "json failed\nline2 | detail",
+		SOAPError:           "soap fault\r\ncode | msg",
+		HTTPSProbeError:     "tls error\npeer | cert",
+		Warnings:            []string{"warn line 1\nwarn line 2"},
+	}).FormatMarkdown()
+	assertValidMarkdownTables(t, wireMD)
+	for _, want := range []string{`json failed line2 \| detail`, `soap fault code \| msg`, `tls error peer \| cert`, "- warn line 1 warn line 2\n"} {
+		if !strings.Contains(wireMD, want) {
+			t.Errorf("wire markdown missing sanitized substring %q:\n%s", want, wireMD)
+		}
+	}
+
+	gtfsMD := (GTFSAuditReport{
+		PrimaryURL:        "https://gtfs.example/feed.zip",
+		FallbackURL:       "https://fallback.example/feed.zip",
+		FallbackAttempted: true,
+		Attempts: []GTFSAttemptResult{
+			{Attempt: 1, StatusCode: 502, Error: "attempt err\nline2 | pipe"},
+		},
+		ConditionalCheckAttempted: true,
+		ConditionalError:          "cond err\nsecond | third",
+		FallbackError:             "fb err\nrow2 | col",
+	}).FormatMarkdown()
+	assertValidMarkdownTables(t, gtfsMD)
+	for _, want := range []string{`attempt err line2 \| pipe`, `cond err second \| third`, `fb err row2 \| col`} {
+		if !strings.Contains(gtfsMD, want) {
+			t.Errorf("gtfs markdown missing sanitized substring %q:\n%s", want, gtfsMD)
+		}
+	}
+
+	railMD := (RailProbeReport{
+		StationsProbed: 1,
+		Passes:         1,
+		ErrorCount:     1,
+		Errors:         []string{"pass=0 stop=3700: first line\nsecond line"},
+	}).FormatMarkdown()
+	assertValidMarkdownTables(t, railMD)
+	if !strings.Contains(railMD, "- pass=0 stop=3700: first line second line\n") {
+		t.Errorf("rail markdown did not collapse multiline error bullet:\n%s", railMD)
+	}
+}
+
+func TestRunAlertsAudit_JSONUsesSnakeCaseKeys(t *testing.T) {
+	t.Parallel()
+
+	feed := &gtfsrt.FeedMessage{
+		Header: &gtfsrt.FeedHeader{
+			GtfsRealtimeVersion: new("2.0"),
+			Timestamp:           proto.Uint64(1774596600),
+		},
+		Entity: []*gtfsrt.FeedEntity{
+			{
+				Id: new("alert-json-1"),
+				Alert: &gtfsrt.Alert{
+					InformedEntity: []*gtfsrt.EntitySelector{
+						{RouteId: new("480"), StopId: new("21455")},
+					},
+					HeaderText: &gtfsrt.TranslatedString{
+						Translation: []*gtfsrt.TranslatedString_Translation{
+							{Text: new("שיבוש בקו 480"), Language: new("he")},
+						},
+					},
+				},
+			},
+		},
+	}
+	rawProto, err := proto.Marshal(feed)
+	if err != nil {
+		t.Fatalf("marshal alerts proto: %v", err)
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/x-protobuf")
+		w.WriteHeader(http.StatusOK)
+		if _, writeErr := w.Write(rawProto); writeErr != nil {
+			t.Errorf("write proto: %v", writeErr)
+		}
+	}))
+	defer srv.Close()
+
+	client := newTestUpstreamClient(t, srv.URL)
+	fetcher, err := alerts.NewFetcher(client, srv.URL, "", "")
+	if err != nil {
+		t.Fatalf("alerts.NewFetcher: %v", err)
+	}
+
+	report, fixtures, err := RunAlertsAudit(t.Context(), fetcher, 10)
+	if err != nil {
+		t.Fatalf("RunAlertsAudit: %v", err)
+	}
+
+	rawReport, err := json.Marshal(report)
+	if err != nil {
+		t.Fatalf("json.Marshal(report): %v", err)
+	}
+	var reportObj map[string]any
+	if unmarshalErr := json.Unmarshal(rawReport, &reportObj); unmarshalErr != nil {
+		t.Fatalf("json.Unmarshal(report): %v", unmarshalErr)
+	}
+	summaryObj, ok := reportObj["summary"].(map[string]any)
+	if !ok {
+		t.Fatalf("report.summary missing or not object: %s", string(rawReport))
+	}
+	for k := range summaryObj {
+		if k != strings.ToLower(k) {
+			t.Errorf("summary JSON key %q is not snake_case", k)
+		}
+	}
+	for _, wantKey := range []string{"total_alerts", "unique_alerts", "with_route_id", "missing_route_id", "pct_text_only", "language_counts", "feed_timestamp"} {
+		if _, exists := summaryObj[wantKey]; !exists {
+			t.Errorf("summary JSON missing key %q: %s", wantKey, string(rawReport))
+		}
+	}
+
+	rawFixtures, err := json.Marshal(fixtures)
+	if err != nil {
+		t.Fatalf("json.Marshal(fixtures): %v", err)
+	}
+	var fixtureObjs []map[string]any
+	if unmarshalErr := json.Unmarshal(rawFixtures, &fixtureObjs); unmarshalErr != nil {
+		t.Fatalf("json.Unmarshal(fixtures): %v", unmarshalErr)
+	}
+	if len(fixtureObjs) != 1 {
+		t.Fatalf("len(fixtureObjs) = %d, want 1", len(fixtureObjs))
+	}
+	for k := range fixtureObjs[0] {
+		if k != strings.ToLower(k) {
+			t.Errorf("fixture JSON key %q is not snake_case", k)
+		}
+	}
+	for _, wantKey := range []string{"id", "header_text", "language", "route_ids", "stop_ids"} {
+		if _, exists := fixtureObjs[0][wantKey]; !exists {
+			t.Errorf("fixture JSON missing key %q: %s", wantKey, string(rawFixtures))
+		}
+	}
+}
+
+type countingStopTransport struct {
+	calls atomic.Int32
+	body  []byte
+}
+
+func (c *countingStopTransport) Name() string { return "json_get" }
+
+func (c *countingStopTransport) FetchAllActiveTrips(_ context.Context) (siri.StreamResponse, error) {
+	return siri.StreamResponse{}, io.EOF
+}
+
+func (c *countingStopTransport) FetchStopMonitoring(_ context.Context, _ string) (siri.StreamResponse, error) {
+	c.calls.Add(1)
+	return siri.StreamResponse{
+		Body:        io.NopCloser(bytes.NewReader(c.body)),
+		ContentType: "application/json",
+		StatusCode:  http.StatusOK,
+		FetchedAt:   time.Now().UTC(),
+	}, nil
+}
+
+func TestRunRailProbe_PreCanceledContextDoesNotIssueRequests(t *testing.T) {
+	t.Parallel()
+
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+
+	tr := &countingStopTransport{body: []byte(`{"Siri":{"ServiceDelivery":{"StopMonitoringDelivery":[]}}}`)}
+	stations := []gtfs.RailStation{{StopID: "S1", StopCode: "37001"}}
+
+	report, err := RunRailProbe(ctx, tr, stations, RailProbeOptions{
+		Window: 2 * time.Second,
+		Passes: 1,
+	})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("RunRailProbe(pre-canceled) error = %v, want context.Canceled", err)
+	}
+	if report.TotalRequests != 0 {
+		t.Errorf("TotalRequests = %d, want 0", report.TotalRequests)
+	}
+	if got := tr.calls.Load(); got != 0 {
+		t.Errorf("transport calls = %d, want 0", got)
+	}
+}
+
+func TestRunRailProbe_MalformedETADoesNotInflateCoverage(t *testing.T) {
+	t.Parallel()
+
+	payload := []byte(`{
+  "Siri": {
+    "ServiceDelivery": {
+      "StopMonitoringDelivery": [
+        {
+          "MonitoredStopVisit": [
+            {
+              "MonitoredVehicleJourney": {
+                "LineRef": "9001",
+                "OperatorRef": "2",
+                "FramedVehicleJourneyRef": {
+                  "DataFrameRef": "2026-03-27",
+                  "DatedVehicleJourneyRef": "RAIL-VALID"
+                },
+                "MonitoredCall": {
+                  "StopPointRef": "37001",
+                  "ExpectedArrivalTime": "2026-03-27T08:30:00+03:00"
+                }
+              }
+            },
+            {
+              "MonitoredVehicleJourney": {
+                "LineRef": "9002",
+                "OperatorRef": "2",
+                "FramedVehicleJourneyRef": {
+                  "DataFrameRef": "2026-03-27",
+                  "DatedVehicleJourneyRef": "RAIL-BAD-ETA"
+                },
+                "MonitoredCall": {
+                  "StopPointRef": "37001",
+                  "ExpectedArrivalTime": "N/A"
+                }
+              }
+            }
+          ]
+        }
+      ]
+    }
+  }
+}`)
+
+	tr := &countingStopTransport{body: payload}
+	stations := []gtfs.RailStation{{StopID: "S1", StopCode: "37001"}}
+
+	report, err := RunRailProbe(t.Context(), tr, stations, RailProbeOptions{
+		Window: 2 * time.Second,
+		Passes: 1,
+	})
+	if err != nil {
+		t.Fatalf("RunRailProbe() error = %v", err)
+	}
+	if report.TotalVisits != 2 {
+		t.Fatalf("TotalVisits = %d, want 2", report.TotalVisits)
+	}
+	if report.VisitsWithExpectedArrival != 1 {
+		t.Errorf("VisitsWithExpectedArrival = %d, want 1 (malformed \"N/A\" must not count)", report.VisitsWithExpectedArrival)
+	}
+	if report.ExpectedArrivalCoveragePct != 50.0 {
+		t.Errorf("ExpectedArrivalCoveragePct = %.2f, want 50.00", report.ExpectedArrivalCoveragePct)
 	}
 }

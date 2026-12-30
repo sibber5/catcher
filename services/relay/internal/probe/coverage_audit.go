@@ -136,11 +136,11 @@ func RunCoverageAudit(ctx context.Context, transport siri.Transport, gtfsZipPath
 	defer closeIgnore(decoded)
 
 	visits, err := parseTransportVisits(transport, resp.ContentType, decoded)
-	drainErr := drainAll(decoded)
 	if err != nil {
+		drainIgnore(resp.Body)
 		return CoverageAuditReport{}, err
 	}
-	if drainErr != nil {
+	if drainErr := drainAll(decoded); drainErr != nil {
 		return CoverageAuditReport{}, fmt.Errorf("probe: drain coverage stream: %w", drainErr)
 	}
 
@@ -272,25 +272,26 @@ func (r CoverageAuditReport) FormatMarkdown() string {
 		r.TotalVisits, r.MatchedVisits, r.UnmatchedVisits)
 	if len(r.Warnings) > 0 {
 		for _, w := range r.Warnings {
-			buf = fmt.Appendf(buf, "> **Warning:** %s\n\n", w)
+			buf = fmt.Appendf(buf, "> **Warning:** %s\n\n", collapseMarkdownLine(w))
 		}
 	}
 	buf = fmt.Appendf(buf, "| Mode | GTFS Routes | Matched Routes | Visits | GPS Visits | ETA Visits | Recommended Status | Rail Probe Flag |\n")
 	buf = fmt.Appendf(buf, "| :--- | ---: | ---: | ---: | ---: | ---: | :--- | :---: |\n")
 	for _, m := range r.Modes {
 		buf = fmt.Appendf(buf, "| %s | %d | %d | %d | %d (%.1f%%) | %d (%.1f%%) | `%s` | %t |\n",
-			m.DisplayName, m.TotalRoutes, m.MatchedRoutes, m.TotalVisits,
+			markdownCell(m.DisplayName), m.TotalRoutes, m.MatchedRoutes, m.TotalVisits,
 			m.VisitsWithGPS, m.GPSCoveragePct, m.VisitsWithExpectedArrival, m.ETACoveragePct,
-			liveFeedStatusLabel(m.RecommendedStatus), m.FlaggedForRailProbe)
+			markdownCell(liveFeedStatusLabel(m.RecommendedStatus)), m.FlaggedForRailProbe)
 	}
 	return string(buf)
 }
 
 func parseTransportVisits(transport siri.Transport, contentType string, r io.Reader) ([]siri.Visit, error) {
+	redact := transportRedactor(transport)
 	if transport.Name() == "soap" || strings.Contains(strings.ToLower(contentType), "xml") {
-		return siri.ParseSOAPVisits(r)
+		return siri.ParseSOAPVisitsWithRedactor(r, redact)
 	}
-	return siri.ParseJSONVisits(r)
+	return siri.ParseJSONVisitsWithRedactor(r, redact)
 }
 
 func loadGTFSModeIndex(zipPath string) (agencies map[string]string, routes map[string]gtfsRouteMeta, retErr error) {

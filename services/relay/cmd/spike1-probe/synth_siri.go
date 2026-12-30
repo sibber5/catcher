@@ -4,7 +4,10 @@
 package main
 
 import (
+	"errors"
 	"fmt"
+	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/spf13/cobra"
@@ -33,15 +36,23 @@ func newSynthSiriCmd(rootOpts *rootOptions) *cobra.Command {
 		Short: "Generate a deterministic synthetic MOT SIRI-SM v2.8 JSON fixture from a static GTFS zip",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
+			gtfsZip = strings.TrimSpace(gtfsZip)
+			if gtfsZip == "" {
+				return newUsageError(errors.New("--gtfs-zip must not be empty"))
+			}
+			outPath = strings.TrimSpace(outPath)
+			if outPath == "" || filepath.Clean(outPath) == "." {
+				return newUsageError(errors.New("--out must not be empty"))
+			}
 			targetTime, err := time.Parse(time.RFC3339, rawTime)
 			if err != nil {
 				return newUsageError(fmt.Errorf("invalid --time %q (want RFC3339): %w", rawTime, err))
 			}
-			if maxTrips < 0 {
-				return newUsageError(fmt.Errorf("--max-trips must be non-negative (got %d)", maxTrips))
+			if maxTrips <= 0 {
+				return newUsageError(fmt.Errorf("--max-trips must be positive (got %d)", maxTrips))
 			}
-			if jitterSec < 0 {
-				return newUsageError(fmt.Errorf("--jitter-sec must be non-negative (got %d)", jitterSec))
+			if jitterSec < 0 || jitterSec > probe.MaxSynthJitterSec {
+				return newUsageError(fmt.Errorf("--jitter-sec must be between 0 and %d (got %d)", probe.MaxSynthJitterSec, jitterSec))
 			}
 
 			payload, summary, err := probe.GenerateSyntheticSIRI(gtfsZip, probe.SynthOptions{

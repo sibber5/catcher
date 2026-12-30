@@ -4,14 +4,20 @@
 package netbind
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
 	"net/url"
 	"regexp"
+	"slices"
+	"strconv"
 	"strings"
 )
 
-const redactedValue = "REDACTED"
+const (
+	redactedValue  = "REDACTED"
+	maxUnwrapDepth = 64
+)
 
 var embeddedURLRegexp = regexp.MustCompile(`(?i)[a-z][a-z0-9+.-]*://[^\s"'<>)\]]+`)
 
@@ -30,17 +36,21 @@ func RedactURL(rawURL string) string {
 
 	u.User = nil
 	if u.RawQuery != "" {
-		query, qErr := url.ParseQuery(u.RawQuery)
-		if qErr != nil {
+		if hasBareQuerySegment(u.RawQuery) {
 			u.RawQuery = redactedValue
 		} else {
-			for key, vals := range query {
-				for i := range vals {
-					vals[i] = redactedValue
+			query, qErr := url.ParseQuery(u.RawQuery)
+			if qErr != nil {
+				u.RawQuery = redactedValue
+			} else {
+				for key, vals := range query {
+					for i := range vals {
+						vals[i] = redactedValue
+					}
+					query[key] = vals
 				}
-				query[key] = vals
+				u.RawQuery = query.Encode()
 			}
-			u.RawQuery = query.Encode()
 		}
 	}
 	if u.Fragment != "" {
@@ -62,15 +72,19 @@ func RedactURLHostOnly(rawURL string) string {
 	return fmt.Sprintf("%s://%s/%s", u.Scheme, u.Host, redactedValue)
 }
 
-// SafeError unwraps *url.Error recursively via errors.As and scrubs any
-// embedded URLs so credentials in URLs or query strings are redacted before
-// returning a log-safe error string.
+// SafeError formats err for logging while redacting credentials in URLs and
+// query strings. Direct *url.Error values and joined errors preserve structure,
+// while wrapped errors retain their outer context with every inner *url.Error
+// URL and any embedded URL scrubbed.
 func SafeError(err error) string {
 	if err == nil {
 		return ""
 	}
 
-	if urlErr, ok := errors.AsType[*url.Error](err); ok {
+	if urlErr, ok := err.(*url.Error); ok { //nolint:errorlint // intentionally match direct *url.Error so wrapped errors preserve outer context.
+		if urlErr == nil {
+			return ""
+		}
 		redacted := RedactURL(urlErr.URL)
 		if urlErr.Err == nil {
 			return fmt.Sprintf("%s %s", urlErr.Op, redacted)
@@ -78,11 +92,85 @@ func SafeError(err error) string {
 		return fmt.Sprintf("%s %s: %s", urlErr.Op, redacted, SafeError(urlErr.Err))
 	}
 
-	return scrubEmbeddedURLs(err.Error())
+	if joined, ok := err.(interface{ Unwrap() []error }); ok {
+		children := joined.Unwrap()
+		rawParts := make([]string, 0, len(children))
+		safeParts := make([]string, 0, len(children))
+		for _, child := range children {
+			if child == nil {
+				continue
+			}
+			rawParts = append(rawParts, child.Error())
+			safeParts = append(safeParts, SafeError(child))
+		}
+		if len(safeParts) > 0 && err.Error() == strings.Join(rawParts, "\n") {
+			return strings.Join(safeParts, "\n")
+		}
+	}
+
+	msg := err.Error()
+	var urls []string
+	collectURLErrorURLs(err, 0, &urls)
+	if len(urls) > 1 {
+		slices.SortFunc(urls, func(a, b string) int {
+			return cmp.Compare(len(b), len(a))
+		})
+	}
+	for _, rawURL := range urls {
+		redacted := RedactURL(rawURL)
+		if quoted := strconv.Quote(rawURL); strings.Contains(msg, quoted) {
+			msg = strings.ReplaceAll(msg, quoted, strconv.Quote(redacted))
+		}
+		msg = strings.ReplaceAll(msg, rawURL, redacted)
+	}
+
+	return scrubEmbeddedURLs(msg)
+}
+
+func collectURLErrorURLs(err error, depth int, out *[]string) {
+	if err == nil || depth >= maxUnwrapDepth {
+		return
+	}
+	if urlErr, ok := err.(*url.Error); ok { //nolint:errorlint // manually traverse unwrap chain to collect every *url.Error URL.
+		if urlErr == nil {
+			return
+		}
+		if urlErr.URL != "" && !slices.Contains(*out, urlErr.URL) {
+			*out = append(*out, urlErr.URL)
+		}
+		collectURLErrorURLs(urlErr.Err, depth+1, out)
+		return
+	}
+	if joined, ok := err.(interface{ Unwrap() []error }); ok {
+		for _, child := range joined.Unwrap() {
+			collectURLErrorURLs(child, depth+1, out)
+		}
+		return
+	}
+	if unwrapped := errors.Unwrap(err); unwrapped != nil {
+		collectURLErrorURLs(unwrapped, depth+1, out)
+	}
 }
 
 func scrubEmbeddedURLs(s string) string {
 	return embeddedURLRegexp.ReplaceAllStringFunc(s, RedactURL)
+}
+
+func hasBareQuerySegment(rawQuery string) bool {
+	for rawQuery != "" {
+		var seg string
+		if idx := strings.IndexAny(rawQuery, "&;"); idx >= 0 {
+			seg = rawQuery[:idx]
+			rawQuery = rawQuery[idx+1:]
+		} else {
+			seg = rawQuery
+			rawQuery = ""
+		}
+		if seg != "" && !strings.ContainsRune(seg, '=') {
+			return true
+		}
+	}
+	return false
 }
 
 func fallbackRedactURL(rawURL string) string {

@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"path/filepath"
 	"slices"
@@ -37,10 +38,11 @@ type RailStation struct {
 // unique stops served by rail routes (route_type == "2"), sorted by StopCode
 // (falling back to StopID when StopCode is empty).
 func ExtractRailStops(zipPath string) (stations []RailStation, retErr error) {
-	cleaned := filepath.Clean(zipPath)
-	if strings.TrimSpace(zipPath) == "" {
+	trimmed := strings.TrimSpace(zipPath)
+	if trimmed == "" {
 		return nil, errors.New("gtfs: zipPath must not be empty")
 	}
+	cleaned := filepath.Clean(trimmed)
 
 	f, err := os.Open(cleaned)
 	if err != nil {
@@ -142,6 +144,7 @@ func openBOMStrippedCSV(f *zip.File) (*csv.Reader, map[string]int, io.Closer, er
 	cr := csv.NewReader(br)
 	cr.LazyQuotes = true
 	cr.FieldsPerRecord = -1
+	cr.ReuseRecord = true
 
 	header, headerErr := cr.Read()
 	if headerErr != nil {
@@ -308,11 +311,23 @@ func scanRailStops(f *zip.File, railStopIDs map[string]struct{}) ([]RailStation,
 		if latErr != nil {
 			return nil, closeWithError(closer, fmt.Errorf("gtfs: invalid stop_lat %q for stop_id %q: %w", latStr, stopID, latErr))
 		}
+		if math.IsNaN(lat) || math.IsInf(lat, 0) {
+			return nil, closeWithError(closer, fmt.Errorf("gtfs: non-finite stop_lat %q for stop_id %q", latStr, stopID))
+		}
+		if math.Abs(lat) > 90 {
+			return nil, closeWithError(closer, fmt.Errorf("gtfs: out-of-range stop_lat %q for stop_id %q", latStr, stopID))
+		}
 
 		lonStr := strings.TrimSpace(csvField(rec, stopLonIdx))
 		lon, lonErr := strconv.ParseFloat(lonStr, 64)
 		if lonErr != nil {
 			return nil, closeWithError(closer, fmt.Errorf("gtfs: invalid stop_lon %q for stop_id %q: %w", lonStr, stopID, lonErr))
+		}
+		if math.IsNaN(lon) || math.IsInf(lon, 0) {
+			return nil, closeWithError(closer, fmt.Errorf("gtfs: non-finite stop_lon %q for stop_id %q", lonStr, stopID))
+		}
+		if math.Abs(lon) > 180 {
+			return nil, closeWithError(closer, fmt.Errorf("gtfs: out-of-range stop_lon %q for stop_id %q", lonStr, stopID))
 		}
 
 		var stopCode string

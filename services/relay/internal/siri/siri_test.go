@@ -14,6 +14,7 @@ import (
 	"encoding/xml"
 	"errors"
 	"io"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -30,6 +31,15 @@ type roundTripFunc func(*http.Request) (*http.Response, error)
 
 func (f roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) {
 	return f(req)
+}
+
+type errCloseReadCloser struct {
+	io.Reader
+	closeErr error
+}
+
+func (e errCloseReadCloser) Close() error {
+	return e.closeErr
 }
 
 func newTestUpstreamClient(t *testing.T, srv *httptest.Server) *http.Client {
@@ -316,6 +326,80 @@ func TestJSONGetTransport_RedactsAPIKeyOnErrors(t *testing.T) {
 			if strings.Contains(err.Error(), apiKey) {
 				t.Fatalf("error leaked apiKey: %q", err.Error())
 			}
+		}
+	})
+
+	t.Run("url-encoded apiKey redacted outside URL", func(t *testing.T) {
+		t.Parallel()
+
+		const specialKey = "sec+ret/key=42"
+		encodedKey := url.QueryEscape(specialKey)
+		if encodedKey == specialKey {
+			t.Fatalf("test setup error: expected %q to differ from QueryEscape %q", specialKey, encodedKey)
+		}
+
+		// 1. Transport error echoing percent-encoded key outside any URL.
+		failClient := &http.Client{
+			Transport: roundTripFunc(func(_ *http.Request) (*http.Response, error) {
+				return nil, errors.New("upstream proxy rejected token " + encodedKey + " before forwarding")
+			}),
+		}
+		tr, err := siri.NewJSONGetTransport(failClient, "https://mot.example", specialKey)
+		if err != nil {
+			t.Fatalf("NewJSONGetTransport() error = %v", err)
+		}
+
+		resp, fetchErr := tr.FetchAllActiveTrips(t.Context())
+		closeBody(t, resp.Body)
+		if fetchErr == nil {
+			t.Fatal("expected transport error")
+		}
+		if strings.Contains(fetchErr.Error(), encodedKey) || strings.Contains(fetchErr.Error(), specialKey) {
+			t.Fatalf("transport error leaked percent-encoded or raw apiKey: %q", fetchErr.Error())
+		}
+		if !strings.Contains(fetchErr.Error(), "REDACTED") {
+			t.Fatalf("transport error missing REDACTED marker: %q", fetchErr.Error())
+		}
+
+		// 2. Non-200 cleanup error echoing percent-encoded key outside any URL.
+		nonOKClient := &http.Client{
+			Transport: roundTripFunc(func(_ *http.Request) (*http.Response, error) {
+				return &http.Response{
+					StatusCode: http.StatusBadGateway,
+					Body: errCloseReadCloser{
+						Reader:   strings.NewReader(""),
+						closeErr: errors.New("stream reset for " + encodedKey),
+					},
+				}, nil
+			}),
+		}
+		trNonOK, err := siri.NewJSONGetTransport(nonOKClient, "https://mot.example", specialKey)
+		if err != nil {
+			t.Fatalf("NewJSONGetTransport() error = %v", err)
+		}
+		nonOKResp, nonOKErr := trNonOK.FetchAllActiveTrips(t.Context())
+		closeBody(t, nonOKResp.Body)
+		if nonOKErr == nil {
+			t.Fatal("expected HTTP 502 error")
+		}
+		if strings.Contains(nonOKErr.Error(), encodedKey) || strings.Contains(nonOKErr.Error(), specialKey) {
+			t.Fatalf("non-200 error leaked percent-encoded or raw apiKey: %q", nonOKErr.Error())
+		}
+		if !strings.Contains(nonOKErr.Error(), "REDACTED") {
+			t.Fatalf("non-200 error missing REDACTED marker: %q", nonOKErr.Error())
+		}
+
+		// 3. Direct RedactSecrets / ParseJSONVisitsWithRedactor scrubs percent-encoded key.
+		errJSON := `{"Siri":{"ServiceDelivery":{"StopMonitoringDelivery":{"ErrorCondition":{"AccessNotAllowedError":{"ErrorText":"invalid token ` + encodedKey + ` and raw ` + specialKey + `"}}}}}}`
+		_, parseErr := siri.ParseJSONVisitsWithRedactor(strings.NewReader(errJSON), tr.RedactSecrets)
+		if parseErr == nil {
+			t.Fatal("expected JSON ErrorCondition error")
+		}
+		if strings.Contains(parseErr.Error(), encodedKey) || strings.Contains(parseErr.Error(), specialKey) {
+			t.Fatalf("parse error leaked percent-encoded or raw apiKey: %q", parseErr.Error())
+		}
+		if !strings.Contains(parseErr.Error(), "REDACTED") {
+			t.Fatalf("parse error missing REDACTED marker: %q", parseErr.Error())
 		}
 	})
 }
@@ -935,6 +1019,121 @@ func TestOpenDecodedBody_GzipAndLimits(t *testing.T) {
 			t.Fatalf("decoded bytes mismatch")
 		}
 	})
+
+	t.Run("oversized FCOMMENT header without NUL rejected with bounded reads", func(t *testing.T) {
+		t.Parallel()
+		const maxDecompressed = int64(64)
+		const maxCompressed = maxDecompressed + maxDecompressed/100 + 256
+
+		// Standard 10-byte gzip header with FCOMMENT flag (0x10) followed by endless non-NUL bytes.
+		header := []byte{0x1f, 0x8b, 0x08, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff}
+		src := &repeatingCountReader{prefix: header, pattern: []byte("AAAAAAAA")}
+
+		rc, err := siri.OpenDecodedBody(src, "gzip", maxDecompressed)
+		if rc != nil {
+			closeBody(t, rc)
+		}
+		if !errors.Is(err, siri.ErrPayloadTooLarge) {
+			t.Fatalf("OpenDecodedBody(FCOMMENT) err = %v, want ErrPayloadTooLarge", err)
+		}
+		if src.read > maxCompressed+1 {
+			t.Fatalf("compressed bytes read = %d, want <= %d", src.read, maxCompressed+1)
+		}
+	})
+
+	t.Run("oversized FEXTRA header rejected with bounded reads", func(t *testing.T) {
+		t.Parallel()
+		const maxDecompressed = int64(4096)
+		const maxCompressed = maxDecompressed + maxDecompressed/100 + 256
+
+		// Standard 10-byte gzip header with FEXTRA flag (0x04) and XLEN = 65535.
+		header := []byte{0x1f, 0x8b, 0x08, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff, 0xff, 0xff}
+		src := &repeatingCountReader{prefix: header, pattern: []byte("BBBBBBBB")}
+
+		rc, err := siri.OpenDecodedBody(src, "gzip", maxDecompressed)
+		if rc != nil {
+			closeBody(t, rc)
+		}
+		if !errors.Is(err, siri.ErrPayloadTooLarge) {
+			t.Fatalf("OpenDecodedBody(FEXTRA) err = %v, want ErrPayloadTooLarge", err)
+		}
+		if src.read > maxCompressed+1 {
+			t.Fatalf("compressed bytes read = %d, want <= %d", src.read, maxCompressed+1)
+		}
+	})
+
+	t.Run("repeated empty deflate stored blocks rejected with bounded reads", func(t *testing.T) {
+		t.Parallel()
+		const maxDecompressed = int64(4096)
+		const maxCompressed = maxDecompressed + maxDecompressed/100 + 256
+
+		// Valid 10-byte gzip header followed by repeated 0-byte non-final stored deflate blocks (0x00 0x00 0x00 0xff 0xff).
+		header := []byte{0x1f, 0x8b, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff}
+		emptyStoredBlock := []byte{0x00, 0x00, 0x00, 0xff, 0xff}
+		src := &repeatingCountReader{prefix: header, pattern: emptyStoredBlock}
+
+		rc, err := siri.OpenDecodedBody(src, "gzip", maxDecompressed)
+		if err != nil {
+			t.Fatalf("OpenDecodedBody(empty stored blocks) unexpected open error = %v", err)
+		}
+		t.Cleanup(func() {
+			if closeErr := rc.Close(); closeErr != nil && !errors.Is(closeErr, siri.ErrPayloadTooLarge) {
+				t.Errorf("rc.Close() unexpected error = %v", closeErr)
+			}
+		})
+
+		_, readErr := io.ReadAll(rc)
+		if !errors.Is(readErr, siri.ErrPayloadTooLarge) {
+			t.Fatalf("io.ReadAll(empty stored blocks) err = %v, want ErrPayloadTooLarge", readErr)
+		}
+		if src.read > maxCompressed+1 {
+			t.Fatalf("compressed bytes read = %d, want <= %d", src.read, maxCompressed+1)
+		}
+	})
+
+	t.Run("MaxInt64 decompressed limit does not overflow compressed bound", func(t *testing.T) {
+		t.Parallel()
+		payload := gzipBytes(t, []byte(`{}`))
+		rc, err := siri.OpenDecodedBody(bytes.NewReader(payload), "gzip", math.MaxInt64)
+		if err != nil {
+			t.Fatalf("OpenDecodedBody(MaxInt64) error = %v", err)
+		}
+		t.Cleanup(func() { closeBody(t, rc) })
+		got, readErr := io.ReadAll(rc)
+		if readErr != nil {
+			t.Fatalf("io.ReadAll() error = %v", readErr)
+		}
+		if string(got) != `{}` {
+			t.Fatalf("got %q, want {}", string(got))
+		}
+	})
+}
+
+type repeatingCountReader struct {
+	prefix  []byte
+	pattern []byte
+	pos     int
+	read    int64
+}
+
+func (r *repeatingCountReader) Read(p []byte) (int, error) {
+	if len(p) == 0 {
+		return 0, nil
+	}
+	n := 0
+	if r.pos < len(r.prefix) {
+		copied := copy(p, r.prefix[r.pos:])
+		r.pos += copied
+		n += copied
+	}
+	for n < len(p) {
+		patOff := (r.pos - len(r.prefix)) % len(r.pattern)
+		copied := copy(p[n:], r.pattern[patOff:])
+		r.pos += copied
+		n += copied
+	}
+	r.read += int64(n)
+	return n, nil
 }
 
 func TestParseJSONVisits_AndParseSOAPVisits(t *testing.T) {
@@ -1214,6 +1413,74 @@ func TestParseJSONVisits_ObjectFormFlexTypesErrorsAndCoordValidation(t *testing.
 			v.ExpectedDepartureTime != "2026-12-28T20:11:30+02:00" ||
 			!v.HasLocation || !v.HasBearing || !v.HasVelocity {
 			t.Fatalf("unexpected visit: %+v", v)
+		}
+	})
+
+	t.Run("ignores non-scalar unused PublishedLineName OriginRef DestinationRef and MonitoringRef", func(t *testing.T) {
+		t.Parallel()
+		cases := []struct {
+			name    string
+			payload string
+		}{
+			{
+				name: "array PublishedLineName and object refs",
+				payload: `{
+  "Siri": {
+    "ServiceDelivery": {
+      "StopMonitoringDelivery": [{
+        "MonitoringRef": {"value": "37350"},
+        "MonitoredStopVisit": [{
+          "MonitoringRef": ["37350"],
+          "RecordedAtTime": "2026-12-28T20:09:45+02:00",
+          "MonitoredVehicleJourney": {
+            "LineRef": "240",
+            "PublishedLineName": ["240"],
+            "OperatorRef": "5",
+            "OriginRef": {"value": "10001"},
+            "DestinationRef": {"value": "20002"},
+            "MonitoredCall": {"StopPointRef": "37350"}
+          }
+        }]
+      }]
+    }
+  }
+}`,
+			},
+			{
+				name: "localized object PublishedLineName and array refs",
+				payload: `{
+  "Siri": {
+    "ServiceDelivery": {
+      "StopMonitoringDelivery": [{
+        "MonitoredStopVisit": [{
+          "RecordedAtTime": "2026-12-28T20:09:45+02:00",
+          "MonitoredVehicleJourney": {
+            "LineRef": "240",
+            "PublishedLineName": {"value": "240", "lang": "he"},
+            "OperatorRef": "5",
+            "OriginRef": ["10001"],
+            "DestinationRef": {"value": "20002", "lang": "he"},
+            "MonitoredCall": {"StopPointRef": "37350"}
+          }
+        }]
+      }]
+    }
+  }
+}`,
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				visits, err := siri.ParseJSONVisits(strings.NewReader(tc.payload))
+				if err != nil {
+					t.Fatalf("ParseJSONVisits() error = %v", err)
+				}
+				if len(visits) != 1 || visits[0].LineRef != "240" || visits[0].OperatorRef != "5" || visits[0].StopPointRef != "37350" {
+					t.Fatalf("unexpected visits: %+v", visits)
+				}
+			})
 		}
 	})
 
@@ -1669,6 +1936,14 @@ func TestJSONGetTransportWithConfig_ValidatesDetailLevelParamSyntaxAndReservedNa
 	}); err != nil {
 		t.Fatalf("valid ASCII identifier DetailLevelParam failed: %v", err)
 	}
+
+	// Reject port-only URLs without a hostname on both JSON and SOAP transports.
+	if _, err := siri.NewJSONGetTransport(client, "https://:8080/2.8/json", "k"); err == nil {
+		t.Fatal("NewJSONGetTransport accepted port-only URL without hostname")
+	}
+	if _, err := siri.NewSOAPTransport(client, "http://:8081/siri", "ref", ""); err == nil {
+		t.Fatal("NewSOAPTransport accepted port-only URL without hostname")
+	}
 }
 
 func TestParseVisits_FlexFloatNullResetTopLevelBodyErrorAndWhitespaceCollapse(t *testing.T) {
@@ -1824,4 +2099,480 @@ func TestValidateDetailLevelParam_AndSOAPBodyServiceDelivery(t *testing.T) {
 			t.Errorf("err = %q, want typed error name and both text chunks", err.Error())
 		}
 	})
+}
+
+func TestSOAPTransport_RedactsSecretStraddling256ByteBoundaryBeforeTruncation(t *testing.T) {
+	t.Parallel()
+
+	const requestorRef = "zqx9-secret-token-7741"
+	const secretPrefix = "zqx9"
+
+	// Place requestorRef across bytes 250..272 of the extracted error string so any
+	// truncation at 256 bytes prior to redaction would slice and leak its prefix.
+	ecPad := strings.Repeat("a", 250-len("AccessNotAllowedError: "))
+	faultPad := strings.Repeat("b", 250-len("soap:Client: "))
+
+	cases := []struct {
+		name string
+		body string
+	}{
+		{
+			name: "long SOAP ErrorCondition straddling 256-byte cap",
+			body: `<?xml version="1.0" encoding="UTF-8"?>
+<soap:Envelope xmlns:soap="http://schemas.xmlsoap.org/soap/envelope/">
+  <soap:Body>
+    <GetStopMonitoringServiceResponse>
+      <Answer>
+        <StopMonitoringDelivery>
+          <ErrorCondition>
+            <AccessNotAllowedError><ErrorText>` + ecPad + requestorRef + ` trailing detail</ErrorText></AccessNotAllowedError>
+          </ErrorCondition>
+        </StopMonitoringDelivery>
+      </Answer>
+    </GetStopMonitoringServiceResponse>
+  </soap:Body>
+</soap:Envelope>`,
+		},
+		{
+			name: "long SOAP Fault straddling 256-byte cap",
+			body: `<?xml version="1.0" encoding="UTF-8"?>
+<soap:Envelope xmlns:soap="http://schemas.xmlsoap.org/soap/envelope/">
+  <soap:Body>
+    <soap:Fault>
+      <faultcode>soap:Client</faultcode>
+      <faultstring>` + faultPad + requestorRef + ` trailing detail</faultstring>
+    </soap:Fault>
+  </soap:Body>
+</soap:Envelope>`,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "text/xml; charset=utf-8")
+				w.WriteHeader(http.StatusInternalServerError)
+				if _, err := w.Write([]byte(tc.body)); err != nil {
+					t.Errorf("w.Write() error = %v", err)
+				}
+			}))
+			t.Cleanup(srv.Close)
+
+			tr, err := siri.NewSOAPTransport(newTestUpstreamClient(t, srv), srv.URL, requestorRef, "")
+			if err != nil {
+				t.Fatalf("NewSOAPTransport() error = %v", err)
+			}
+
+			resp, err := tr.FetchAllActiveTrips(t.Context())
+			closeBody(t, resp.Body)
+			statusErr, ok := errors.AsType[*siri.HTTPStatusError](err)
+			if !ok {
+				t.Fatalf("err = %v, want *siri.HTTPStatusError", err)
+			}
+			if statusErr.StatusCode != http.StatusInternalServerError {
+				t.Fatalf("StatusCode = %d, want 500", statusErr.StatusCode)
+			}
+			if strings.Contains(statusErr.Detail, secretPrefix) || strings.Contains(err.Error(), secretPrefix) {
+				t.Fatalf("leaked requestorRef prefix %q in error: %q", secretPrefix, err.Error())
+			}
+			if !strings.Contains(statusErr.Detail, "REDACT") {
+				t.Fatalf("expected REDACTED marker in Detail %q", statusErr.Detail)
+			}
+		})
+	}
+}
+
+func TestSecretRedactorAndParseVisitsWithRedactor_ScrubsBeforeTruncation(t *testing.T) {
+	t.Parallel()
+
+	const (
+		jsonVal      = "jxk8-test-val-4421"
+		apiKeyPrefix = "jxk8"
+		reqRef       = "zqx9-test-ref-7741"
+		reqRefPrefix = "zqx9"
+	)
+
+	// Nil receivers must be safe and return input unchanged.
+	var nilJSON *siri.JSONGetTransport
+	if got := nilJSON.RedactSecrets("plain"); got != "plain" {
+		t.Fatalf("nil JSONGetTransport.RedactSecrets = %q, want plain", got)
+	}
+	var nilSOAP *siri.SOAPTransport
+	if got := nilSOAP.RedactSecrets("plain"); got != "plain" {
+		t.Fatalf("nil SOAPTransport.RedactSecrets = %q, want plain", got)
+	}
+
+	jsonTr, err := siri.NewJSONGetTransport(&http.Client{}, "https://mot.example", jsonVal)
+	if err != nil {
+		t.Fatalf("NewJSONGetTransport() error = %v", err)
+	}
+	soapTr, err := siri.NewSOAPTransport(&http.Client{}, "https://mot.example/soap", reqRef, "")
+	if err != nil {
+		t.Fatalf("NewSOAPTransport() error = %v", err)
+	}
+
+	t.Run("JSON ErrorCondition straddling 256-byte inner cap redacts before truncation", func(t *testing.T) {
+		t.Parallel()
+		for _, offset := range []int{248, 250} {
+			pad := strings.Repeat("a", offset-len("AccessNotAllowedError: "))
+			body := `{"Siri":{"ServiceDelivery":{"StopMonitoringDelivery":{"ErrorCondition":{"AccessNotAllowedError":{"ErrorText":"` + pad + jsonVal + ` tail"}}}}}}`
+			_, parseErr := siri.ParseJSONVisitsWithRedactor(strings.NewReader(body), jsonTr.RedactSecrets)
+			if parseErr == nil {
+				t.Fatalf("offset=%d: expected JSON ErrorCondition error", offset)
+			}
+			msg := parseErr.Error()
+			if strings.Contains(msg, apiKeyPrefix) {
+				t.Fatalf("offset=%d: leaked apiKey prefix %q in %q", offset, apiKeyPrefix, msg)
+			}
+			wantMarker := "REDACT"
+			if offset == 248 {
+				wantMarker = "REDACTED"
+			}
+			if !strings.Contains(msg, wantMarker) {
+				t.Fatalf("offset=%d: expected %q in %q", offset, wantMarker, msg)
+			}
+		}
+	})
+
+	t.Run("JSON flexString decode error straddling 256-byte cap redacts before truncation", func(t *testing.T) {
+		t.Parallel()
+		pad := strings.Repeat("f", 215)
+		body := `{"Siri":{"ServiceDelivery":{"StopMonitoringDelivery":[{"MonitoredStopVisit":[{"MonitoredVehicleJourney":{"LineRef":{"bad":"` + pad + jsonVal + `"}}}]}]}}}`
+		_, parseErr := siri.ParseJSONVisitsWithRedactor(strings.NewReader(body), jsonTr.RedactSecrets)
+		if parseErr == nil {
+			t.Fatal("expected JSON flexString decode error")
+		}
+		if strings.Contains(parseErr.Error(), apiKeyPrefix) {
+			t.Fatalf("leaked apiKey prefix %q in flexString error: %q", apiKeyPrefix, parseErr.Error())
+		}
+	})
+
+	t.Run("SOAP Fault and ErrorCondition straddling 256-byte inner cap redact before truncation", func(t *testing.T) {
+		t.Parallel()
+		for _, offset := range []int{248, 250} {
+			ecPad := strings.Repeat("a", offset-len("AccessNotAllowedError: "))
+			ecBody := `<?xml version="1.0" encoding="UTF-8"?>
+<soap:Envelope xmlns:soap="http://schemas.xmlsoap.org/soap/envelope/">
+  <soap:Body>
+    <GetStopMonitoringServiceResponse>
+      <Answer>
+        <StopMonitoringDelivery>
+          <ErrorCondition>
+            <AccessNotAllowedError><ErrorText>` + ecPad + reqRef + ` tail</ErrorText></AccessNotAllowedError>
+          </ErrorCondition>
+        </StopMonitoringDelivery>
+      </Answer>
+    </GetStopMonitoringServiceResponse>
+  </soap:Body>
+</soap:Envelope>`
+			_, ecErr := siri.ParseSOAPVisitsWithRedactor(strings.NewReader(ecBody), soapTr.RedactSecrets)
+			if ecErr == nil {
+				t.Fatalf("offset=%d: expected SOAP ErrorCondition error", offset)
+			}
+			if strings.Contains(ecErr.Error(), reqRefPrefix) {
+				t.Fatalf("offset=%d: SOAP ErrorCondition leaked prefix %q: %q", offset, reqRefPrefix, ecErr.Error())
+			}
+			wantMarker := "REDACT"
+			if offset == 248 {
+				wantMarker = "REDACTED"
+			}
+			if !strings.Contains(ecErr.Error(), wantMarker) {
+				t.Fatalf("offset=%d: SOAP ErrorCondition missing %q: %q", offset, wantMarker, ecErr.Error())
+			}
+
+			faultPad := strings.Repeat("b", offset-len("soap:Client: "))
+			faultBody := `<?xml version="1.0" encoding="UTF-8"?>
+<soap:Envelope xmlns:soap="http://schemas.xmlsoap.org/soap/envelope/">
+  <soap:Body>
+    <soap:Fault>
+      <faultcode>soap:Client</faultcode>
+      <faultstring>` + faultPad + reqRef + ` tail</faultstring>
+    </soap:Fault>
+  </soap:Body>
+</soap:Envelope>`
+			_, faultErr := siri.ParseSOAPVisitsWithRedactor(strings.NewReader(faultBody), soapTr.RedactSecrets)
+			if faultErr == nil {
+				t.Fatalf("offset=%d: expected SOAP Fault error", offset)
+			}
+			if strings.Contains(faultErr.Error(), reqRefPrefix) {
+				t.Fatalf("offset=%d: SOAP Fault leaked prefix %q: %q", offset, reqRefPrefix, faultErr.Error())
+			}
+			if !strings.Contains(faultErr.Error(), wantMarker) {
+				t.Fatalf("offset=%d: SOAP Fault missing %q: %q", offset, wantMarker, faultErr.Error())
+			}
+		}
+	})
+
+	t.Run("SOAP malformed Bearing over 512 bytes with secret straddling 250 and 510 leaks zero prefix", func(t *testing.T) {
+		t.Parallel()
+		for _, padLen := range []int{218, 510} {
+			bearingVal := strings.Repeat("x", padLen) + reqRef + "tail"
+			body := `<?xml version="1.0" encoding="UTF-8"?>
+<soap:Envelope xmlns:soap="http://schemas.xmlsoap.org/soap/envelope/">
+  <soap:Body>
+    <GetStopMonitoringServiceResponse>
+      <Answer>
+        <StopMonitoringDelivery>
+          <MonitoredStopVisit>
+            <MonitoredVehicleJourney><Bearing>` + bearingVal + `</Bearing></MonitoredVehicleJourney>
+          </MonitoredStopVisit>
+        </StopMonitoringDelivery>
+      </Answer>
+    </GetStopMonitoringServiceResponse>
+  </soap:Body>
+</soap:Envelope>`
+			_, parseErr := siri.ParseSOAPVisitsWithRedactor(strings.NewReader(body), soapTr.RedactSecrets)
+			if parseErr == nil {
+				t.Fatalf("padLen=%d: expected Bearing parse error", padLen)
+			}
+			if strings.Contains(parseErr.Error(), reqRefPrefix) {
+				t.Fatalf("padLen=%d: SOAP Bearing error leaked prefix %q: %q", padLen, reqRefPrefix, parseErr.Error())
+			}
+		}
+	})
+}
+
+func TestParseVisits_ExtendedSIRIErrorConditionsObjectDescriptionsAndSOAPVariants(t *testing.T) {
+	t.Parallel()
+
+	extendedErrors := []string{
+		"UnapprovedKeyAccessError",
+		"ParametersIgnoredError",
+		"EndpointDeniedAccessError",
+		"EndpointNotAvailableAccessError",
+		"UnknownSubscriberError",
+		"UnknownSubscriptionError",
+		"UnknownExtensionsError",
+		"VendorCustomQuotaError",
+	}
+
+	for _, errName := range extendedErrors {
+		t.Run("json_"+errName, func(t *testing.T) {
+			t.Parallel()
+			body := `{"Siri":{"ServiceDelivery":{"StopMonitoringDelivery":{"ErrorCondition":{"` + errName + `":{"ErrorText":{"value":"Key expired","lang":"en"}}}}}}}`
+			_, err := siri.ParseJSONVisits(strings.NewReader(body))
+			if err == nil {
+				t.Fatalf("expected error for JSON %s", errName)
+			}
+			if !strings.Contains(err.Error(), errName+": Key expired") {
+				t.Errorf("err = %q, want substring %q", err.Error(), errName+": Key expired")
+			}
+		})
+
+		t.Run("soap_"+errName, func(t *testing.T) {
+			t.Parallel()
+			body := `<?xml version="1.0" encoding="UTF-8"?>
+<S:Envelope xmlns:S="http://schemas.xmlsoap.org/soap/envelope/">
+  <S:Body>
+    <GetStopMonitoringResponse>
+      <Answer>
+        <StopMonitoringDelivery>
+          <ErrorCondition>
+            <` + errName + `><ErrorText>Detail for ` + errName + `</ErrorText></` + errName + `>
+          </ErrorCondition>
+        </StopMonitoringDelivery>
+      </Answer>
+    </GetStopMonitoringResponse>
+  </S:Body>
+</S:Envelope>`
+			_, err := siri.ParseSOAPVisits(strings.NewReader(body))
+			if err == nil {
+				t.Fatalf("expected error for SOAP %s", errName)
+			}
+			if !strings.Contains(err.Error(), errName+": Detail for "+errName) {
+				t.Errorf("err = %q, want substring %q", err.Error(), errName+": Detail for "+errName)
+			}
+		})
+	}
+
+	t.Run("json object and array form Description and ErrorText never fail type unmarshal", func(t *testing.T) {
+		t.Parallel()
+		cases := []struct {
+			name string
+			body string
+			want string
+		}{
+			{
+				name: "localized value object Description",
+				body: `{"Siri":{"ServiceDelivery":{"StopMonitoringDelivery":{"Status":false,"ErrorCondition":{"Description":{"value":"Key expired","lang":"en"}}}}}}`,
+				want: "Key expired",
+			},
+			{
+				name: "xml-to-json #text Description with UnapprovedKeyAccessError",
+				body: `{"Siri":{"ServiceDelivery":{"ErrorCondition":{"UnapprovedKeyAccessError":{},"Description":{"#text":"Unapproved key","@lang":"en"}}}}}`,
+				want: "UnapprovedKeyAccessError: Unapproved key",
+			},
+			{
+				name: "array of localized Description objects",
+				body: `{"Siri":{"ServiceDelivery":{"ErrorCondition":{"Description":[{"value":"Rate limited","lang":"en"},{"value":"חריגה","lang":"he"}]}}}}`,
+				want: "Rate limited",
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				_, err := siri.ParseJSONVisits(strings.NewReader(tc.body))
+				if err == nil {
+					t.Fatalf("expected error for %s", tc.name)
+				}
+				if !strings.Contains(err.Error(), tc.want) {
+					t.Errorf("err = %q, want substring %q", err.Error(), tc.want)
+				}
+				if strings.Contains(err.Error(), "cannot unmarshal") {
+					t.Errorf("err returned raw JSON unmarshal failure: %q", err.Error())
+				}
+			})
+		}
+	})
+
+	t.Run("SOAP Body.Siri.ServiceDelivery parses visits and surfaces errors", func(t *testing.T) {
+		t.Parallel()
+		visitsXML := `<?xml version="1.0" encoding="UTF-8"?>
+<S:Envelope xmlns:S="http://schemas.xmlsoap.org/soap/envelope/">
+  <S:Body>
+    <Siri xmlns="http://www.siri.org.uk/siri">
+      <ServiceDelivery>
+        <Status>true</Status>
+        <StopMonitoringDelivery>
+          <Status>true</Status>
+          <MonitoredStopVisit>
+            <MonitoredVehicleJourney>
+              <LineRef>480</LineRef>
+              <OperatorRef>3</OperatorRef>
+              <MonitoredCall><StopPointRef>30001</StopPointRef></MonitoredCall>
+            </MonitoredVehicleJourney>
+          </MonitoredStopVisit>
+        </StopMonitoringDelivery>
+      </ServiceDelivery>
+    </Siri>
+  </S:Body>
+</S:Envelope>`
+		visits, err := siri.ParseSOAPVisits(strings.NewReader(visitsXML))
+		if err != nil {
+			t.Fatalf("ParseSOAPVisits(Body.Siri.ServiceDelivery) error = %v", err)
+		}
+		if len(visits) != 1 || visits[0].LineRef != "480" || visits[0].StopPointRef != "30001" {
+			t.Fatalf("unexpected visits: %+v", visits)
+		}
+
+		errXML := `<?xml version="1.0" encoding="UTF-8"?>
+<S:Envelope xmlns:S="http://schemas.xmlsoap.org/soap/envelope/">
+  <S:Body>
+    <Siri xmlns="http://www.siri.org.uk/siri">
+      <ServiceDelivery>
+        <Status>false</Status>
+        <ErrorCondition><UnapprovedKeyAccessError><ErrorText>Invalid subscriber key</ErrorText></UnapprovedKeyAccessError></ErrorCondition>
+      </ServiceDelivery>
+    </Siri>
+  </S:Body>
+</S:Envelope>`
+		_, err = siri.ParseSOAPVisits(strings.NewReader(errXML))
+		if err == nil || !strings.Contains(err.Error(), "UnapprovedKeyAccessError: Invalid subscriber key") {
+			t.Fatalf("ParseSOAPVisits(Body.Siri error) = %v, want UnapprovedKeyAccessError", err)
+		}
+	})
+
+	t.Run("SOAP GetStopMonitoringResponse omitting Answer parses visits and surfaces errors", func(t *testing.T) {
+		t.Parallel()
+		visitsXML := `<?xml version="1.0" encoding="UTF-8"?>
+<S:Envelope xmlns:S="http://schemas.xmlsoap.org/soap/envelope/">
+  <S:Body>
+    <GetStopMonitoringResponse>
+      <StopMonitoringDelivery>
+        <Status>true</Status>
+        <MonitoredStopVisit>
+          <MonitoredVehicleJourney>
+            <LineRef>240</LineRef>
+            <OperatorRef>5</OperatorRef>
+            <MonitoredCall><StopPointRef>37350</StopPointRef></MonitoredCall>
+          </MonitoredVehicleJourney>
+        </MonitoredStopVisit>
+      </StopMonitoringDelivery>
+    </GetStopMonitoringResponse>
+  </S:Body>
+</S:Envelope>`
+		visits, err := siri.ParseSOAPVisits(strings.NewReader(visitsXML))
+		if err != nil {
+			t.Fatalf("ParseSOAPVisits(no Answer) error = %v", err)
+		}
+		if len(visits) != 1 || visits[0].LineRef != "240" || visits[0].StopPointRef != "37350" {
+			t.Fatalf("unexpected visits: %+v", visits)
+		}
+
+		statusFalseXML := `<?xml version="1.0" encoding="UTF-8"?>
+<S:Envelope xmlns:S="http://schemas.xmlsoap.org/soap/envelope/">
+  <S:Body>
+    <GetStopMonitoringResponse>
+      <StopMonitoringDelivery>
+        <Status>false</Status>
+        <ErrorCondition><ParametersIgnoredError><ErrorText>Ignored DetailLevel</ErrorText></ParametersIgnoredError></ErrorCondition>
+      </StopMonitoringDelivery>
+    </GetStopMonitoringResponse>
+  </S:Body>
+</S:Envelope>`
+		_, err = siri.ParseSOAPVisits(strings.NewReader(statusFalseXML))
+		if err == nil || !strings.Contains(err.Error(), "ParametersIgnoredError: Ignored DetailLevel") {
+			t.Fatalf("ParseSOAPVisits(no Answer error) = %v, want ParametersIgnoredError", err)
+		}
+
+		// Also verify HTTP 500 SOAP error detail extraction works for both Body.Siri and no-Answer responses.
+		srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "text/xml; charset=utf-8")
+			w.WriteHeader(http.StatusInternalServerError)
+			if _, writeErr := w.Write([]byte(statusFalseXML)); writeErr != nil {
+				t.Errorf("w.Write() error = %v", writeErr)
+			}
+		}))
+		t.Cleanup(srv.Close)
+
+		tr, err := siri.NewSOAPTransport(newTestUpstreamClient(t, srv), srv.URL, "ref", "")
+		if err != nil {
+			t.Fatalf("NewSOAPTransport() error = %v", err)
+		}
+		resp, err := tr.FetchAllActiveTrips(t.Context())
+		closeBody(t, resp.Body)
+		statusErr, ok := errors.AsType[*siri.HTTPStatusError](err)
+		if !ok || !strings.Contains(statusErr.Detail, "ParametersIgnoredError: Ignored DetailLevel") {
+			t.Fatalf("HTTP 500 err = %v, want ParametersIgnoredError detail", err)
+		}
+	})
+}
+
+func TestTransports_SOAPActionCTLRejectionAndNilReceiverGuards(t *testing.T) {
+	t.Parallel()
+
+	client := &http.Client{}
+	for _, badAction := range []string{"Act\x00ion", "Act\x7fion", "Act\x1bion", "Act\x0bion"} {
+		if _, err := siri.NewSOAPTransport(client, "https://mot.example/soap", "ref", badAction); err == nil {
+			t.Errorf("NewSOAPTransport(soapAction=%q) succeeded, want CTL rejection", badAction)
+		}
+	}
+	if _, err := siri.NewSOAPTransport(client, "https://mot.example/soap", "ref", "http://example.org/\tAction"); err != nil {
+		t.Errorf("NewSOAPTransport with HTAB soapAction unexpected error = %v", err)
+	}
+
+	var nilJSON *siri.JSONGetTransport
+	if _, err := nilJSON.FetchAllActiveTrips(t.Context()); err == nil {
+		t.Error("nil JSONGetTransport.FetchAllActiveTrips() = nil, want error")
+	}
+	if _, err := nilJSON.FetchStopMonitoring(t.Context(), "37000"); err == nil {
+		t.Error("nil JSONGetTransport.FetchStopMonitoring() = nil, want error")
+	}
+	zeroJSON := &siri.JSONGetTransport{}
+	if _, err := zeroJSON.FetchAllActiveTrips(t.Context()); err == nil {
+		t.Error("zero JSONGetTransport.FetchAllActiveTrips() = nil, want error")
+	}
+
+	var nilSOAP *siri.SOAPTransport
+	if _, err := nilSOAP.FetchAllActiveTrips(t.Context()); err == nil {
+		t.Error("nil SOAPTransport.FetchAllActiveTrips() = nil, want error")
+	}
+	if _, err := nilSOAP.FetchStopMonitoring(t.Context(), "37000"); err == nil {
+		t.Error("nil SOAPTransport.FetchStopMonitoring() = nil, want error")
+	}
+	zeroSOAP := &siri.SOAPTransport{}
+	if _, err := zeroSOAP.FetchAllActiveTrips(t.Context()); err == nil {
+		t.Error("zero SOAPTransport.FetchAllActiveTrips() = nil, want error")
+	}
 }

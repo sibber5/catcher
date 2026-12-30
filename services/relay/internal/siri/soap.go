@@ -34,7 +34,10 @@ type SOAPTransport struct {
 	soapAction   string
 }
 
-var _ Transport = (*SOAPTransport)(nil)
+var (
+	_ Transport      = (*SOAPTransport)(nil)
+	_ SecretRedactor = (*SOAPTransport)(nil)
+)
 
 type soapRequestEnvelope struct {
 	XMLName xml.Name        `xml:"soapenv:Envelope"`
@@ -82,8 +85,8 @@ func NewSOAPTransport(client *http.Client, endpointURL, requestorRef, soapAction
 	if ref == "" {
 		return nil, errors.New("siri soap: requestorRef must not be empty")
 	}
-	if strings.ContainsAny(soapAction, "\r\n") {
-		return nil, errors.New("siri soap: soapAction must not contain CR or LF")
+	if hasHeaderCTL(soapAction) {
+		return nil, errors.New("siri soap: soapAction contains invalid control characters")
 	}
 	return &SOAPTransport{
 		client:       client,
@@ -96,6 +99,14 @@ func NewSOAPTransport(client *http.Client, endpointURL, requestorRef, soapAction
 // Name returns the transport identifier.
 func (t *SOAPTransport) Name() string {
 	return soapTransportName
+}
+
+// RedactSecrets replaces the transport RequestorRef in msg with REDACTED.
+func (t *SOAPTransport) RedactSecrets(msg string) string {
+	if t == nil {
+		return msg
+	}
+	return redactSecret(msg, t.requestorRef)
 }
 
 // FetchAllActiveTrips fetches the full active-trips snapshot using
@@ -150,6 +161,19 @@ func (t *SOAPTransport) buildRequestBody(monitoringRef string, now time.Time) ([
 }
 
 func (t *SOAPTransport) fetch(ctx context.Context, monitoringRef string) (StreamResponse, error) {
+	if t == nil {
+		return StreamResponse{}, errors.New("siri soap: transport must not be nil")
+	}
+	if t.client == nil {
+		return StreamResponse{}, errors.New("siri soap: http client must not be nil")
+	}
+	if strings.TrimSpace(t.endpointURL) == "" {
+		return StreamResponse{}, errors.New("siri soap: endpointURL must not be empty")
+	}
+	if ctx == nil {
+		return StreamResponse{}, errors.New("siri soap: context must not be nil")
+	}
+
 	payload, err := t.buildRequestBody(monitoringRef, time.Now())
 	if err != nil {
 		return StreamResponse{}, err
@@ -157,7 +181,7 @@ func (t *SOAPTransport) fetch(ctx context.Context, monitoringRef string) (Stream
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, t.endpointURL, bytes.NewReader(payload))
 	if err != nil {
-		return StreamResponse{}, fmt.Errorf("siri soap: build request: %s", redactSecret(netbind.SafeError(err), t.requestorRef))
+		return StreamResponse{}, fmt.Errorf("siri soap: build request: %s", t.RedactSecrets(netbind.SafeError(err)))
 	}
 	req.Header.Set("Content-Type", soapContentType)
 	req.Header.Set("Accept-Encoding", "gzip")
@@ -166,14 +190,14 @@ func (t *SOAPTransport) fetch(ctx context.Context, monitoringRef string) (Stream
 
 	resp, err := t.client.Do(req)
 	if err != nil {
-		return StreamResponse{}, wrapRequestError(soapTransportName, "request failed", err, t.requestorRef)
+		return StreamResponse{}, wrapRequestError(soapTransportName, "request failed", err, t.RedactSecrets)
 	}
 	fetchedAt := time.Now().UTC()
 
 	if resp.StatusCode != http.StatusOK {
 		detail, drainErr := readSOAPErrorDetail(resp.Body, resp.Header.Get("Content-Encoding"), t.requestorRef)
 		closeErr := resp.Body.Close()
-		return StreamResponse{}, formatNonOKError(soapTransportName, resp.StatusCode, detail, drainErr, closeErr, t.requestorRef)
+		return StreamResponse{}, formatNonOKError(soapTransportName, resp.StatusCode, detail, drainErr, closeErr, t.RedactSecrets)
 	}
 
 	return StreamResponse{
@@ -184,6 +208,16 @@ func (t *SOAPTransport) fetch(ctx context.Context, monitoringRef string) (Stream
 		FetchedAt:       fetchedAt,
 		ContentLength:   resp.ContentLength,
 	}, nil
+}
+
+func hasHeaderCTL(s string) bool {
+	for i := range len(s) {
+		b := s[i]
+		if (b < 0x20 && b != '\t') || b == 0x7f {
+			return true
+		}
+	}
+	return false
 }
 
 func formatSOAPActionHeader(raw string) string {

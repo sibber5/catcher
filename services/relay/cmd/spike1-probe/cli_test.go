@@ -960,6 +960,24 @@ func TestCLI_FailClosedBindIP(t *testing.T) {
 	if badEnvCode := execute(t.Context(), []string{"version"}, &stdout, &stderr); badEnvCode != 2 {
 		t.Fatalf("invalid CATCHER_RELAY_ALLOW_ANY_BIND exit=%d, want 2 (stderr=%s)", badEnvCode, stderr.String())
 	}
+
+	// Invalid --bind-ip literals exit with usage code 2 without issuing requests.
+	t.Setenv("CATCHER_RELAY_ALLOW_ANY_BIND", "")
+	for _, badBindIP := range []string{"not-an-ip", "0.0.0.0"} {
+		stdout.Reset()
+		stderr.Reset()
+		code := execute(t.Context(), []string{
+			"wire-audit",
+			"--bind-ip", badBindIP,
+			"--json-url", siriSrv.URL,
+			"--key", "test-key",
+			"--allow-plain-http",
+			"--allowed-plain-http-host", mustURLHost(t, siriSrv.URL),
+		}, &stdout, &stderr)
+		if code != 2 {
+			t.Fatalf("wire-audit --bind-ip=%s exit=%d, want 2 (stderr=%s)", badBindIP, code, stderr.String())
+		}
+	}
 }
 
 func TestCLI_StopsFileBOMStrippingAndConfigValidationExitCode2(t *testing.T) {
@@ -987,6 +1005,10 @@ func TestCLI_StopsFileBOMStrippingAndConfigValidationExitCode2(t *testing.T) {
 		if err := os.WriteFile(stopsPath, []byte("3700\n"), 0o600); err != nil {
 			t.Fatalf("write stops file: %v", err)
 		}
+		twoStopsPath := filepath.Join(t.TempDir(), "two_stops.txt")
+		if err := os.WriteFile(twoStopsPath, []byte("3700\n680\n"), 0o600); err != nil {
+			t.Fatalf("write two stops file: %v", err)
+		}
 
 		cases := []struct {
 			name string
@@ -1013,8 +1035,20 @@ func TestCLI_StopsFileBOMStrippingAndConfigValidationExitCode2(t *testing.T) {
 				args: []string{"rail-probe", "--allow-any-bind", "--mode", "soap", "--url", "https://mot.example/soap", "--key", "k", "--stops-file", stopsPath, "--soap-action", "Act\nInject"},
 			},
 			{
+				name: "rail-probe rate exceeds safety cap",
+				args: []string{"rail-probe", "--allow-any-bind", "--mode", "json", "--url", "https://mot.example", "--key", "k", "--stops-file", twoStopsPath, "--window", "1s", "--passes", "1"},
+			},
+			{
 				name: "alerts-audit invalid alerts-url scheme",
 				args: []string{"alerts-audit", "--allow-any-bind", "--alerts-url", "ftp://mot.example/alerts"},
+			},
+			{
+				name: "alerts-audit invalid auth-header-name syntax",
+				args: []string{"alerts-audit", "--allow-any-bind", "--alerts-url", "https://mot.example/alerts", "--auth-header-name", "Bad Header", "--auth-header-value", "tok"},
+			},
+			{
+				name: "alerts-audit auth-header-value CRLF",
+				args: []string{"alerts-audit", "--allow-any-bind", "--alerts-url", "https://mot.example/alerts", "--auth-header-name", "X-Api-Key", "--auth-header-value", "tok\r\nX-Injected: 1"},
 			},
 			{
 				name: "gtfs-audit non-https primary-url",
@@ -1137,5 +1171,359 @@ func TestCLI_DetailLevelParamAndSOAPActionEnvFallbacks(t *testing.T) {
 	}
 	if got := soapActionHits.Load(); got != 2 {
 		t.Errorf("soapActionHits = %d, want 2 (wire-audit, rail-probe)", got)
+	}
+}
+
+func TestCLI_WireAuditSOAPStraddlingSecretRedaction(t *testing.T) {
+	t.Parallel()
+
+	const (
+		jsonKey      = "json-test-val-9999"
+		requestorRef = "zqx9-secret-token-7741"
+		secretPrefix = "zqx9"
+	)
+
+	jsonSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if _, err := w.Write([]byte(`{"Siri":{"ServiceDelivery":{"Status":true,"StopMonitoringDelivery":[]}}}`)); err != nil {
+			t.Errorf("write json: %v", err)
+		}
+	}))
+	t.Cleanup(jsonSrv.Close)
+
+	// Case 1: HTTP 500 SOAP ErrorCondition (>260 bytes) where requestorRef straddles bytes 250..272.
+	http500Pad := strings.Repeat("a", 250-len("AccessNotAllowedError: "))
+	http500Body := `<?xml version="1.0" encoding="UTF-8"?>
+<soap:Envelope xmlns:soap="http://schemas.xmlsoap.org/soap/envelope/">
+  <soap:Body>
+    <GetStopMonitoringServiceResponse>
+      <Answer>
+        <StopMonitoringDelivery>
+          <ErrorCondition>
+            <AccessNotAllowedError><ErrorText>` + http500Pad + requestorRef + ` tail</ErrorText></AccessNotAllowedError>
+          </ErrorCondition>
+        </StopMonitoringDelivery>
+      </Answer>
+    </GetStopMonitoringServiceResponse>
+  </soap:Body>
+</soap:Envelope>`
+
+	// Case 2: HTTP 200 SOAP ErrorCondition where requestorRef sits at bytes 250..272 of
+	// the inner ErrorCondition text (previously truncated at 256 bytes before redaction).
+	http200InnerPad := strings.Repeat("b", 250-len("AccessNotAllowedError: "))
+	http200Body := `<?xml version="1.0" encoding="UTF-8"?>
+<soap:Envelope xmlns:soap="http://schemas.xmlsoap.org/soap/envelope/">
+  <soap:Body>
+    <GetStopMonitoringServiceResponse>
+      <Answer>
+        <StopMonitoringDelivery>
+          <ErrorCondition>
+            <AccessNotAllowedError><ErrorText>` + http200InnerPad + requestorRef + ` tail</ErrorText></AccessNotAllowedError>
+          </ErrorCondition>
+        </StopMonitoringDelivery>
+      </Answer>
+    </GetStopMonitoringServiceResponse>
+  </soap:Body>
+</soap:Envelope>`
+
+	// Case 3: HTTP 200 SOAP Fault where requestorRef sits at bytes 248..270 of the inner fault text.
+	http200FaultPad := strings.Repeat("c", 248-len("soap:Client: "))
+	http200FaultBody := `<?xml version="1.0" encoding="UTF-8"?>
+<soap:Envelope xmlns:soap="http://schemas.xmlsoap.org/soap/envelope/">
+  <soap:Body>
+    <soap:Fault>
+      <faultcode>soap:Client</faultcode>
+      <faultstring>` + http200FaultPad + requestorRef + ` tail</faultstring>
+    </soap:Fault>
+  </soap:Body>
+</soap:Envelope>`
+
+	// Case 4: HTTP 200 SOAP parse error (malformed <Bearing> >512 bytes with requestorRef straddling byte 510).
+	http200BearingBody := `<?xml version="1.0" encoding="UTF-8"?>
+<soap:Envelope xmlns:soap="http://schemas.xmlsoap.org/soap/envelope/">
+  <soap:Body>
+    <GetStopMonitoringServiceResponse>
+      <Answer>
+        <StopMonitoringDelivery>
+          <MonitoredStopVisit>
+            <MonitoredVehicleJourney><Bearing>` + strings.Repeat("x", 510) + requestorRef + ` tail</Bearing></MonitoredVehicleJourney>
+          </MonitoredStopVisit>
+        </StopMonitoringDelivery>
+      </Answer>
+    </GetStopMonitoringServiceResponse>
+  </soap:Body>
+</soap:Envelope>`
+
+	cases := []struct {
+		name       string
+		statusCode int
+		body       string
+		wantMarker string
+	}{
+		{name: "HTTP 500 long ErrorCondition", statusCode: http.StatusInternalServerError, body: http500Body, wantMarker: "REDACT"},
+		{name: "HTTP 200 ErrorCondition straddling 256-byte inner cap", statusCode: http.StatusOK, body: http200Body, wantMarker: "REDACT"},
+		{name: "HTTP 200 Fault straddling 256-byte inner cap", statusCode: http.StatusOK, body: http200FaultBody, wantMarker: "REDACTED"},
+		{name: "HTTP 200 malformed Bearing over 512 bytes", statusCode: http.StatusOK, body: http200BearingBody, wantMarker: ""},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			soapSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "text/xml; charset=utf-8")
+				w.WriteHeader(tc.statusCode)
+				if _, err := w.Write([]byte(tc.body)); err != nil {
+					t.Errorf("write soap: %v", err)
+				}
+			}))
+			t.Cleanup(soapSrv.Close)
+
+			allowedHosts := mustURLHost(t, jsonSrv.URL) + "," + mustURLHost(t, soapSrv.URL)
+			stdout, stderr, err := runRootCmd(t,
+				"wire-audit",
+				"--allow-any-bind",
+				"--json-url", jsonSrv.URL,
+				"--soap-url", soapSrv.URL,
+				"--key", jsonKey,
+				"--requestor-ref", requestorRef,
+				"--allow-plain-http",
+				"--allowed-plain-http-host", allowedHosts,
+			)
+			if err != nil {
+				t.Fatalf("wire-audit failed: %v (stderr=%q)", err, stderr)
+			}
+			if strings.Contains(stdout, secretPrefix) || strings.Contains(stderr, secretPrefix) {
+				t.Fatalf("leaked requestorRef prefix %q! stdout=%q stderr=%q", secretPrefix, stdout, stderr)
+			}
+			var report probe.WireAuditReport
+			if unmarshalErr := json.Unmarshal([]byte(stdout), &report); unmarshalErr != nil {
+				t.Fatalf("invalid wire-audit JSON: %v\nstdout=%s", unmarshalErr, stdout)
+			}
+			if report.SOAPAllActiveTripsSupported {
+				t.Fatal("expected SOAPAllActiveTripsSupported == false")
+			}
+			if tc.wantMarker != "" && !strings.Contains(report.SOAPError, tc.wantMarker) {
+				t.Fatalf("expected %q marker in SOAPError, got %q", tc.wantMarker, report.SOAPError)
+			}
+		})
+	}
+
+	// Also verify HTTP 200 JSON ErrorCondition with apiKey straddling bytes 248..270 of the inner error text.
+	t.Run("HTTP 200 JSON ErrorCondition straddling 256-byte inner cap", func(t *testing.T) {
+		t.Parallel()
+		const jsonKeyVal = "jxk8-test-val-4421"
+		const jsonPrefix = "jxk8"
+		jsonPad := strings.Repeat("d", 248-len("AccessNotAllowedError: "))
+		errJSON := `{"Siri":{"ServiceDelivery":{"StopMonitoringDelivery":{"ErrorCondition":{"AccessNotAllowedError":{"ErrorText":"` + jsonPad + jsonKeyVal + ` tail"}}}}}}`
+		errSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			if _, err := w.Write([]byte(errJSON)); err != nil {
+				t.Errorf("write json error: %v", err)
+			}
+		}))
+		t.Cleanup(errSrv.Close)
+
+		stdout, stderr, err := runRootCmd(t,
+			"wire-audit",
+			"--allow-any-bind",
+			"--json-url", errSrv.URL,
+			"--key", jsonKeyVal,
+			"--allow-plain-http",
+			"--allowed-plain-http-host", mustURLHost(t, errSrv.URL),
+		)
+		if err != nil {
+			t.Fatalf("wire-audit failed: %v (stderr=%q)", err, stderr)
+		}
+		if strings.Contains(stdout, jsonPrefix) || strings.Contains(stderr, jsonPrefix) {
+			t.Fatalf("leaked apiKey prefix %q! stdout=%q stderr=%q", jsonPrefix, stdout, stderr)
+		}
+		var report probe.WireAuditReport
+		if unmarshalErr := json.Unmarshal([]byte(stdout), &report); unmarshalErr != nil {
+			t.Fatalf("invalid wire-audit JSON: %v\nstdout=%s", unmarshalErr, stdout)
+		}
+		if report.JSONGetOK {
+			t.Fatal("expected JSONGetOK == false")
+		}
+		if !strings.Contains(report.JSONError, "REDACTED") {
+			t.Fatalf("expected REDACTED marker in JSONError, got %q", report.JSONError)
+		}
+	})
+}
+
+func TestCLI_RejectNonPositiveMaxFlagsAndZeroFixturesExportedWhenOutEmpty(t *testing.T) {
+	t.Parallel()
+
+	zipPath := writeTestGTFSZip(t)
+	outSynth := filepath.Join(t.TempDir(), "synth.json")
+
+	usageCases := []struct {
+		name string
+		args []string
+	}{
+		{
+			name: "alerts-audit --max-fixtures 0",
+			args: []string{"alerts-audit", "--allow-any-bind", "--alerts-url", "https://mot.example/alerts", "--max-fixtures", "0"},
+		},
+		{
+			name: "alerts-audit --max-fixtures -1",
+			args: []string{"alerts-audit", "--allow-any-bind", "--alerts-url", "https://mot.example/alerts", "--max-fixtures", "-1"},
+		},
+		{
+			name: "synth-siri --max-trips 0",
+			args: []string{"synth-siri", "--gtfs-zip", zipPath, "--out", outSynth, "--max-trips", "0"},
+		},
+		{
+			name: "synth-siri --max-trips -5",
+			args: []string{"synth-siri", "--gtfs-zip", zipPath, "--out", outSynth, "--max-trips", "-5"},
+		},
+		{
+			name: "synth-siri whitespace --out",
+			args: []string{"synth-siri", "--gtfs-zip", zipPath, "--out", "   "},
+		},
+		{
+			name: "synth-siri dot --out",
+			args: []string{"synth-siri", "--gtfs-zip", zipPath, "--out", "."},
+		},
+		{
+			name: "synth-siri whitespace --gtfs-zip",
+			args: []string{"synth-siri", "--gtfs-zip", "   ", "--out", outSynth},
+		},
+		{
+			name: "synth-siri excessive --jitter-sec",
+			args: []string{"synth-siri", "--gtfs-zip", zipPath, "--out", outSynth, "--jitter-sec", "999999"},
+		},
+		{
+			name: "coverage-audit whitespace --gtfs-zip",
+			args: []string{"coverage-audit", "--allow-any-bind", "--json-url", "https://mot.example", "--key", "k", "--gtfs-zip", "   "},
+		},
+		{
+			name: "rail-probe empty --gtfs-zip",
+			args: []string{"rail-probe", "--allow-any-bind", "--url", "https://mot.example", "--key", "k", "--gtfs-zip", ""},
+		},
+		{
+			name: "rail-probe dot --gtfs-zip",
+			args: []string{"rail-probe", "--allow-any-bind", "--url", "https://mot.example", "--key", "k", "--gtfs-zip", " . "},
+		},
+		{
+			name: "rail-probe empty --stops-file",
+			args: []string{"rail-probe", "--allow-any-bind", "--url", "https://mot.example", "--key", "k", "--stops-file", "   "},
+		},
+		{
+			name: "rail-probe dot --stops-file",
+			args: []string{"rail-probe", "--allow-any-bind", "--url", "https://mot.example", "--key", "k", "--stops-file", "./"},
+		},
+		{
+			name: "wire-audit CTL byte in --soap-action",
+			args: []string{"wire-audit", "--allow-any-bind", "--json-url", "https://mot.example", "--soap-url", "https://mot.example/soap", "--key", "k", "--soap-action", "Bad\x7fAction"},
+		},
+	}
+
+	for _, badPath := range []string{"", "   ", "."} {
+		if err := writeFileAtomic(badPath, []byte("x")); err == nil {
+			t.Errorf("writeFileAtomic(%q) = nil, want error", badPath)
+		}
+	}
+
+	for _, tc := range usageCases {
+		var stdout, stderr bytes.Buffer
+		code := execute(t.Context(), tc.args, &stdout, &stderr)
+		if code != 2 {
+			t.Errorf("%s exit=%d, want 2 (stderr=%s)", tc.name, code, stderr.String())
+		}
+	}
+
+	langHe := "he"
+	headerHe := "שיבושים בקו 101"
+	rawFeed, marshalErr := proto.Marshal(&gtfsrt.FeedMessage{
+		Header: &gtfsrt.FeedHeader{GtfsRealtimeVersion: new("2.0")},
+		Entity: []*gtfsrt.FeedEntity{
+			{
+				Id: new("alert-empty-out-1"),
+				Alert: &gtfsrt.Alert{
+					HeaderText: &gtfsrt.TranslatedString{
+						Translation: []*gtfsrt.TranslatedString_Translation{
+							{Text: &headerHe, Language: &langHe},
+						},
+					},
+				},
+			},
+		},
+	})
+	if marshalErr != nil {
+		t.Fatalf("marshal alerts feed: %v", marshalErr)
+	}
+	alertsSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/x-protobuf")
+		w.WriteHeader(http.StatusOK)
+		if _, err := w.Write(rawFeed); err != nil {
+			t.Errorf("write alerts feed: %v", err)
+		}
+	}))
+	defer alertsSrv.Close()
+
+	jsonOut, jsonErrOut, jsonErr := runRootCmd(t,
+		"alerts-audit",
+		"--allow-any-bind",
+		"--alerts-url", alertsSrv.URL,
+		"--out-fixtures", "",
+		"--output", "json",
+		"--allow-plain-http",
+		"--allowed-plain-http-host", mustURLHost(t, alertsSrv.URL),
+	)
+	if jsonErr != nil {
+		t.Fatalf("alerts-audit --out-fixtures \"\" json failed: %v (stderr=%q)", jsonErr, jsonErrOut)
+	}
+	var report probe.AlertsAuditReport
+	if err := json.Unmarshal([]byte(jsonOut), &report); err != nil {
+		t.Fatalf("unmarshal alerts report: %v\nstdout=%s", err, jsonOut)
+	}
+	if report.Summary.TotalAlerts != 1 {
+		t.Fatalf("TotalAlerts = %d, want 1", report.Summary.TotalAlerts)
+	}
+	if report.FixturesExported != 0 {
+		t.Fatalf("FixturesExported = %d, want 0 when --out-fixtures is empty", report.FixturesExported)
+	}
+
+	mdOut, mdErrOut, mdErr := runRootCmd(t,
+		"alerts-audit",
+		"--allow-any-bind",
+		"--alerts-url", alertsSrv.URL,
+		"--out-fixtures", "   ",
+		"--output", "markdown",
+		"--allow-plain-http",
+		"--allowed-plain-http-host", mustURLHost(t, alertsSrv.URL),
+	)
+	if mdErr != nil {
+		t.Fatalf("alerts-audit --out-fixtures \"   \" markdown failed: %v (stderr=%q)", mdErr, mdErrOut)
+	}
+	if !strings.Contains(mdOut, "| Fixtures Exported | 0 |") {
+		t.Fatalf("markdown report should show 0 exported fixtures, got:\n%s", mdOut)
+	}
+
+	// Reject --out-fixtures="." (and equivalent paths cleaning to ".") up front
+	// with usage exit code 2 and 0 HTTP requests made.
+	var dotHits atomic.Int32
+	dotSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		dotHits.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer dotSrv.Close()
+
+	for _, badOut := range []string{".", " . ", "./"} {
+		var dotOut, dotErrOut bytes.Buffer
+		dotCode := execute(t.Context(), []string{
+			"alerts-audit",
+			"--allow-any-bind",
+			"--alerts-url", dotSrv.URL,
+			"--out-fixtures", badOut,
+			"--allow-plain-http",
+			"--allowed-plain-http-host", mustURLHost(t, dotSrv.URL),
+		}, &dotOut, &dotErrOut)
+		if dotCode != 2 {
+			t.Fatalf("alerts-audit --out-fixtures=%q exit=%d, want 2 (stderr=%s)", badOut, dotCode, dotErrOut.String())
+		}
+	}
+	if dotHits.Load() != 0 {
+		t.Fatalf("alerts-audit made %d HTTP requests on invalid --out-fixtures, want 0", dotHits.Load())
 	}
 }

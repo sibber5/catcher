@@ -8,6 +8,7 @@ import (
 	"compress/gzip"
 	"context"
 	"crypto/x509"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -120,6 +121,11 @@ func TestNewFetcher_Validation(t *testing.T) {
 			alertsURL: "ftp://gtfs.mot.gov.il/alerts.pb",
 		},
 		{
+			name:      "port-only url without hostname",
+			client:    client,
+			alertsURL: "https://:8443/alerts.pb",
+		},
+		{
 			name:            "header name without value",
 			client:          client,
 			alertsURL:       "https://gtfs.mot.gov.il/alerts.pb",
@@ -132,6 +138,62 @@ func TestNewFetcher_Validation(t *testing.T) {
 			alertsURL:       "https://gtfs.mot.gov.il/alerts.pb",
 			authHeaderName:  "",
 			authHeaderValue: "secret-token",
+		},
+		{
+			name:            "header name with space",
+			client:          client,
+			alertsURL:       "https://gtfs.mot.gov.il/alerts.pb",
+			authHeaderName:  "X Api Key",
+			authHeaderValue: "secret-token",
+		},
+		{
+			name:            "header name with colon",
+			client:          client,
+			alertsURL:       "https://gtfs.mot.gov.il/alerts.pb",
+			authHeaderName:  "X-Api:Key",
+			authHeaderValue: "secret-token",
+		},
+		{
+			name:            "header name with trailing CRLF",
+			client:          client,
+			alertsURL:       "https://gtfs.mot.gov.il/alerts.pb",
+			authHeaderName:  "X-Api-Key\r\n",
+			authHeaderValue: "secret-token",
+		},
+		{
+			name:            "header name with non-ASCII character",
+			client:          client,
+			alertsURL:       "https://gtfs.mot.gov.il/alerts.pb",
+			authHeaderName:  "X-Key-א",
+			authHeaderValue: "secret-token",
+		},
+		{
+			name:            "header value with embedded CRLF injection",
+			client:          client,
+			alertsURL:       "https://gtfs.mot.gov.il/alerts.pb",
+			authHeaderName:  "X-Api-Key",
+			authHeaderValue: "tok\r\nX-Injected: 1",
+		},
+		{
+			name:            "header value with trailing CRLF",
+			client:          client,
+			alertsURL:       "https://gtfs.mot.gov.il/alerts.pb",
+			authHeaderName:  "X-Api-Key",
+			authHeaderValue: "tok\r\n",
+		},
+		{
+			name:            "header value with NUL byte",
+			client:          client,
+			alertsURL:       "https://gtfs.mot.gov.il/alerts.pb",
+			authHeaderName:  "X-Api-Key",
+			authHeaderValue: "tok\x00val",
+		},
+		{
+			name:            "header value with DEL byte",
+			client:          client,
+			alertsURL:       "https://gtfs.mot.gov.il/alerts.pb",
+			authHeaderName:  "X-Api-Key",
+			authHeaderValue: "tok\x7f",
 		},
 	}
 
@@ -148,6 +210,9 @@ func TestNewFetcher_Validation(t *testing.T) {
 
 	if _, okErr := alerts.NewFetcher(client, "https://gtfs.mot.gov.il/alerts.pb", "", ""); okErr != nil {
 		t.Fatalf("NewFetcher() without auth header error = %v", okErr)
+	}
+	if _, okErr := alerts.NewFetcher(client, "https://gtfs.mot.gov.il/alerts.pb", "X-API_Key.1", "Bearer\ttoken-123"); okErr != nil {
+		t.Fatalf("NewFetcher() with valid RFC 7230 token and tab value error = %v", okErr)
 	}
 }
 
@@ -590,6 +655,26 @@ func TestAuditFeed_ScrubsSingleDigitCountryCodesAndTwoDigitAreaCodes(t *testing.
 			want: "מוקד מידע <REDACTED_PHONE> או <REDACTED_PHONE>",
 		},
 		{
+			name: "israel 2-2-3 mobile formatting",
+			in:   "לפרטים חייגו 050-12-34-567 תודה",
+			want: "לפרטים חייגו <REDACTED_PHONE> תודה",
+		},
+		{
+			name: "israel 2-2-3 landline formatting",
+			in:   "מוקד מידע 03-12-34-567 או (03) 12-34-567",
+			want: "מוקד מידע <REDACTED_PHONE> או <REDACTED_PHONE>",
+		},
+		{
+			name: "israel 3-2-2 mobile formatting",
+			in:   "לפרטים חייגו 050-123-45-67 בתאריך 02-12-2026",
+			want: "לפרטים חייגו <REDACTED_PHONE> בתאריך 02-12-2026",
+		},
+		{
+			name: "israel 3-2-2 landline and voip formatting",
+			in:   "מוקד 03-123-45-67 או 077-123-45-67 או (03) 123-45-67",
+			want: "מוקד <REDACTED_PHONE> או <REDACTED_PHONE> או <REDACTED_PHONE>",
+		},
+		{
 			name: "preserves date route and stop ids",
 			in:   "קו 480 תחנה 21455 בתאריך 02-12-2026",
 			want: "קו 480 תחנה 21455 בתאריך 02-12-2026",
@@ -783,5 +868,217 @@ func TestAuditFeed_ActivePeriodPrecedence(t *testing.T) {
 		if len(got) != 1 || got[0] != want {
 			t.Errorf("%s ActivePeriods = %v, want [%v]", id, got, want)
 		}
+	}
+}
+
+func TestAuditFeed_PreferredTranslationDoesNotShortCircuitNonHebrewWithEmbeddedHebrew(t *testing.T) {
+	t.Parallel()
+
+	raw := mustMarshalFeed(t, 1735424000, []*gtfs.FeedEntity{
+		{
+			Id: new("en-with-hebrew-stop-before-he"),
+			Alert: &gtfs.Alert{
+				HeaderText: &gtfs.TranslatedString{
+					Translation: []*gtfs.TranslatedString_Translation{
+						{Language: new("en"), Text: new("Detour near תחנה מרכזית")},
+						{Language: new("he"), Text: new("שינוי מסלול בתחנה מרכזית")},
+					},
+				},
+			},
+		},
+		{
+			Id: new("ar-with-hebrew-stop-before-he"),
+			Alert: &gtfs.Alert{
+				HeaderText: &gtfs.TranslatedString{
+					Translation: []*gtfs.TranslatedString_Translation{
+						{Language: new("ar"), Text: new("تغيير المسار قرب תחנה מרכזית")},
+						{Language: new("he"), Text: new("שינוי מסלול קו 10")},
+					},
+				},
+			},
+		},
+		{
+			Id: new("en-with-hebrew-before-untagged-he"),
+			Alert: &gtfs.Alert{
+				HeaderText: &gtfs.TranslatedString{
+					Translation: []*gtfs.TranslatedString_Translation{
+						{Language: new("en"), Text: new("Closed stop תחנה 1")},
+						{Text: new("תחנה 1 סגורה זמנית")},
+					},
+				},
+			},
+		},
+		{
+			Id: new("untagged-he-before-explicit-he"),
+			Alert: &gtfs.Alert{
+				HeaderText: &gtfs.TranslatedString{
+					Translation: []*gtfs.TranslatedString_Translation{
+						{Text: new("הודעה ללא תג שפה")},
+						{Language: new("he"), Text: new("הודעה בעברית מפורשת")},
+					},
+				},
+			},
+		},
+	})
+
+	_, fixtures, err := alerts.AuditFeed(raw, 10)
+	if err != nil {
+		t.Fatalf("AuditFeed() error = %v", err)
+	}
+	if len(fixtures) != 4 {
+		t.Fatalf("len(fixtures) = %d, want 4", len(fixtures))
+	}
+
+	gotByID := make(map[string]string, len(fixtures))
+	for _, f := range fixtures {
+		gotByID[f.ID] = f.HeaderText
+	}
+
+	wantByID := map[string]string{
+		"en-with-hebrew-stop-before-he":     "שינוי מסלול בתחנה מרכזית",
+		"ar-with-hebrew-stop-before-he":     "שינוי מסלול קו 10",
+		"en-with-hebrew-before-untagged-he": "תחנה 1 סגורה זמנית",
+		"untagged-he-before-explicit-he":    "הודעה בעברית מפורשת",
+	}
+	for id, want := range wantByID {
+		if got := gotByID[id]; got != want {
+			t.Errorf("%s HeaderText = %q, want %q", id, got, want)
+		}
+	}
+}
+
+func TestFetcher_NilAndZeroValueGuards(t *testing.T) {
+	t.Parallel()
+
+	var nilFetcher *alerts.Fetcher
+	if _, err := nilFetcher.Fetch(t.Context()); err == nil {
+		t.Fatal("(*Fetcher)(nil).Fetch() = nil, want error")
+	}
+
+	var zeroFetcher alerts.Fetcher
+	if _, err := zeroFetcher.Fetch(t.Context()); err == nil {
+		t.Fatal("(&Fetcher{}).Fetch() = nil, want error")
+	}
+}
+
+func TestAuditFeed_JSONUsesSnakeCaseKeys(t *testing.T) {
+	t.Parallel()
+
+	raw := mustMarshalFeed(t, 1735425000, []*gtfs.FeedEntity{
+		{
+			Id: new("json-check-1"),
+			Alert: &gtfs.Alert{
+				HeaderText: &gtfs.TranslatedString{
+					Translation: []*gtfs.TranslatedString_Translation{
+						{Text: new("שינוי מסלול קו 12"), Language: new("he")},
+					},
+				},
+				DescriptionText: &gtfs.TranslatedString{
+					Translation: []*gtfs.TranslatedString_Translation{
+						{Text: new("עבודות בכביש"), Language: new("he")},
+					},
+				},
+				InformedEntity: []*gtfs.EntitySelector{
+					{RouteId: new("12"), StopId: new("21455"), AgencyId: new("3")},
+				},
+				ImpactPeriod: []*gtfs.TimeRange{
+					{Start: proto.Uint64(100), End: proto.Uint64(200)},
+				},
+				Cause:         gtfs.Alert_CONSTRUCTION.Enum(),
+				Effect:        gtfs.Alert_DETOUR.Enum(),
+				SeverityLevel: gtfs.Alert_WARNING.Enum(),
+			},
+		},
+	})
+
+	summary, fixtures, err := alerts.AuditFeed(raw, 10)
+	if err != nil {
+		t.Fatalf("AuditFeed() error = %v", err)
+	}
+
+	summaryJSON, err := json.Marshal(summary)
+	if err != nil {
+		t.Fatalf("json.Marshal(summary) error = %v", err)
+	}
+	var summaryMap map[string]any
+	if unmarshalErr := json.Unmarshal(summaryJSON, &summaryMap); unmarshalErr != nil {
+		t.Fatalf("json.Unmarshal(summary) error = %v", unmarshalErr)
+	}
+	for k := range summaryMap {
+		if k != strings.ToLower(k) {
+			t.Errorf("AuditSummary JSON key %q is not snake_case", k)
+		}
+	}
+	for _, wantKey := range []string{
+		"total_alerts",
+		"unique_alerts",
+		"with_route_id",
+		"with_stop_id",
+		"with_agency_id",
+		"with_trip_id",
+		"missing_route_id",
+		"missing_stop_id",
+		"unique_missing_route_id",
+		"unique_missing_stop_id",
+		"missing_both_route_and_stop",
+		"pct_missing_route_id",
+		"pct_missing_stop_id",
+		"pct_text_only",
+		"language_counts",
+		"feed_timestamp",
+	} {
+		if _, ok := summaryMap[wantKey]; !ok {
+			t.Errorf("AuditSummary JSON missing key %q: %s", wantKey, string(summaryJSON))
+		}
+	}
+
+	var decodedSummary alerts.AuditSummary
+	if decodeErr := json.Unmarshal(summaryJSON, &decodedSummary); decodeErr != nil {
+		t.Fatalf("round-trip unmarshal AuditSummary error = %v", decodeErr)
+	}
+	if decodedSummary.TotalAlerts != summary.TotalAlerts || decodedSummary.FeedTimestamp != summary.FeedTimestamp {
+		t.Errorf("AuditSummary round-trip mismatch: got %+v, want %+v", decodedSummary, summary)
+	}
+
+	fixtureJSON, err := json.Marshal(fixtures)
+	if err != nil {
+		t.Fatalf("json.Marshal(fixtures) error = %v", err)
+	}
+	var fixtureMaps []map[string]any
+	if unmarshalErr := json.Unmarshal(fixtureJSON, &fixtureMaps); unmarshalErr != nil {
+		t.Fatalf("json.Unmarshal(fixtures) error = %v", unmarshalErr)
+	}
+	if len(fixtureMaps) != 1 {
+		t.Fatalf("len(fixtureMaps) = %d, want 1", len(fixtureMaps))
+	}
+	for k := range fixtureMaps[0] {
+		if k != strings.ToLower(k) {
+			t.Errorf("SanitizedAlert JSON key %q is not snake_case", k)
+		}
+	}
+	for _, wantKey := range []string{
+		"id",
+		"header_text",
+		"description_text",
+		"language",
+		"route_ids",
+		"stop_ids",
+		"agency_ids",
+		"active_periods",
+		"cause",
+		"effect",
+		"severity_level",
+	} {
+		if _, ok := fixtureMaps[0][wantKey]; !ok {
+			t.Errorf("SanitizedAlert JSON missing key %q: %s", wantKey, string(fixtureJSON))
+		}
+	}
+
+	var decodedFixtures []alerts.SanitizedAlert
+	if decodeErr := json.Unmarshal(fixtureJSON, &decodedFixtures); decodeErr != nil {
+		t.Fatalf("round-trip unmarshal SanitizedAlert error = %v", decodeErr)
+	}
+	if len(decodedFixtures) != 1 || decodedFixtures[0].ID != "json-check-1" || decodedFixtures[0].SeverityLevel != "WARNING" {
+		t.Errorf("SanitizedAlert round-trip mismatch: %+v", decodedFixtures)
 	}
 }

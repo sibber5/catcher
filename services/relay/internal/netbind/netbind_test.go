@@ -10,11 +10,13 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -203,6 +205,24 @@ func TestSafeError_RedactsQueryCredentialsOnTransportFailure(t *testing.T) {
 				wantNot: []string{"SECRET", "access_token", "foo=bar"},
 				want:    []string{"#REDACTED"},
 			},
+			{
+				name:    "bare valueless query token is redacted",
+				raw:     "https://api.example/v1?SECRET_TOKEN",
+				wantNot: []string{"SECRET_TOKEN"},
+				want:    []string{"https://api.example/v1?REDACTED"},
+			},
+			{
+				name:    "mixed key-value and bare query token redacts bare token",
+				raw:     "https://api.example/v1?foo=1&SECRET_TOKEN",
+				wantNot: []string{"SECRET_TOKEN", "=1"},
+				want:    []string{"https://api.example/v1?REDACTED"},
+			},
+			{
+				name:    "standard key-value query parameters preserve keys",
+				raw:     "https://api.example/v1?key=secret&foo=bar",
+				wantNot: []string{"secret", "bar"},
+				want:    []string{"https://api.example/v1?foo=REDACTED&key=REDACTED"},
+			},
 		}
 
 		for _, tc := range cases {
@@ -256,6 +276,72 @@ func TestSafeError_RedactsQueryCredentialsOnTransportFailure(t *testing.T) {
 		}
 		if !strings.Contains(got, "REDACTED") {
 			t.Fatalf("SafeError(non-url error) missing REDACTED: %q", got)
+		}
+	})
+
+	t.Run("SafeError preserves outer context for wrapped url.Error and all siblings in errors.Join", func(t *testing.T) {
+		t.Parallel()
+
+		url1 := (&url.URL{
+			Scheme:   "https",
+			User:     url.UserPassword("alice", "pw1"),
+			Host:     "mot.example",
+			Path:     "/2.8/json",
+			RawQuery: "Key=SECRET_ONE",
+		}).String()
+		url2 := (&url.URL{
+			Scheme:   "https",
+			User:     url.UserPassword("bob", "pw2"),
+			Host:     "fallback.example",
+			Path:     "/soap",
+			RawQuery: "RequestorRef=SECRET_TWO",
+		}).String()
+		urlErr1 := &url.Error{
+			Op:  "Get",
+			URL: url1,
+			Err: errors.New("dial tcp: connection refused"),
+		}
+		urlErr2 := &url.Error{
+			Op:  "Post",
+			URL: url2,
+			Err: errors.New("i/o timeout"),
+		}
+
+		wrapped := fmt.Errorf("probe step failed: %w", urlErr1)
+		gotWrapped := netbind.SafeError(wrapped)
+		if !strings.HasPrefix(gotWrapped, "probe step failed: ") {
+			t.Fatalf("SafeError(wrapped) dropped outer prefix: %q", gotWrapped)
+		}
+		if strings.Contains(gotWrapped, "SECRET_ONE") || strings.Contains(gotWrapped, "alice") || strings.Contains(gotWrapped, "pw1") {
+			t.Fatalf("SafeError(wrapped) leaked secret: %q", gotWrapped)
+		}
+		if !strings.Contains(gotWrapped, "Key=REDACTED") || !strings.Contains(gotWrapped, "connection refused") {
+			t.Fatalf("SafeError(wrapped) missing redacted URL or inner cause: %q", gotWrapped)
+		}
+
+		joined := errors.Join(urlErr1, urlErr2)
+		gotJoined := netbind.SafeError(joined)
+		if strings.Contains(gotJoined, "SECRET_ONE") || strings.Contains(gotJoined, "SECRET_TWO") ||
+			strings.Contains(gotJoined, "alice") || strings.Contains(gotJoined, "bob") {
+			t.Fatalf("SafeError(joined) leaked secret: %q", gotJoined)
+		}
+		if !strings.Contains(gotJoined, "https://mot.example/2.8/json?Key=REDACTED") ||
+			!strings.Contains(gotJoined, "https://fallback.example/soap?RequestorRef=REDACTED") ||
+			!strings.Contains(gotJoined, "connection refused") ||
+			!strings.Contains(gotJoined, "i/o timeout") {
+			t.Fatalf("SafeError(joined) did not preserve both sibling errors cleanly: %q", gotJoined)
+		}
+
+		multiWrapped := fmt.Errorf("primary (%w); fallback (%w)", urlErr1, urlErr2)
+		gotMulti := netbind.SafeError(multiWrapped)
+		if !strings.Contains(gotMulti, "primary (") || !strings.Contains(gotMulti, "fallback (") {
+			t.Fatalf("SafeError(multiWrapped) dropped outer context: %q", gotMulti)
+		}
+		if strings.Contains(gotMulti, "SECRET_ONE") || strings.Contains(gotMulti, "SECRET_TWO") {
+			t.Fatalf("SafeError(multiWrapped) leaked secret: %q", gotMulti)
+		}
+		if !strings.Contains(gotMulti, "Key=REDACTED") || !strings.Contains(gotMulti, "RequestorRef=REDACTED") {
+			t.Fatalf("SafeError(multiWrapped) missing redacted URLs: %q", gotMulti)
 		}
 	})
 }
@@ -645,6 +731,237 @@ func TestUpstreamTransport_BlocksPlainHTTPAndCrossHostRedirect(t *testing.T) {
 			t.Fatal("cross-host HTTP redirect target was dialed despite ErrRedirectBlocked")
 		}
 	})
+
+	t.Run("enforces maxRedirects limit of 10", func(t *testing.T) {
+		t.Parallel()
+
+		srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			stepStr := strings.TrimPrefix(r.URL.Path, "/hop/")
+			remaining, err := strconv.Atoi(stepStr)
+			if err != nil {
+				http.Error(w, "bad hop", http.StatusBadRequest)
+				return
+			}
+			if remaining <= 0 {
+				w.WriteHeader(http.StatusOK)
+				return
+			}
+			http.Redirect(w, r, fmt.Sprintf("/hop/%d", remaining-1), http.StatusFound)
+		}))
+		t.Cleanup(srv.Close)
+
+		pool := x509.NewCertPool()
+		pool.AddCert(srv.Certificate())
+		client, err := netbind.NewUpstreamClient(netbind.UpstreamConfig{
+			RootCAs:               pool,
+			DialTimeout:           2 * time.Second,
+			TLSHandshakeTimeout:   2 * time.Second,
+			ResponseHeaderTimeout: 2 * time.Second,
+		})
+		if err != nil {
+			t.Fatalf("NewUpstreamClient() unexpected error: %v", err)
+		}
+
+		// 9 redirects stay under the 10-redirect ceiling and succeed.
+		okReq, err := http.NewRequestWithContext(t.Context(), http.MethodGet, srv.URL+"/hop/9", nil)
+		if err != nil {
+			t.Fatalf("NewRequestWithContext(9) error: %v", err)
+		}
+		okResp, okErr := client.Do(okReq)
+		if okErr != nil {
+			t.Fatalf("client.Do(9 redirects) unexpected error: %v", okErr)
+		}
+		if closeErr := okResp.Body.Close(); closeErr != nil {
+			t.Errorf("okResp.Body.Close() error: %v", closeErr)
+		}
+		if okResp.StatusCode != http.StatusOK {
+			t.Fatalf("9 redirects status = %d, want 200", okResp.StatusCode)
+		}
+
+		// 10 redirects hit maxRedirects and fail with ErrRedirectBlocked.
+		failReq, err := http.NewRequestWithContext(t.Context(), http.MethodGet, srv.URL+"/hop/10", nil)
+		if err != nil {
+			t.Fatalf("NewRequestWithContext(10) error: %v", err)
+		}
+		failResp, failErr := client.Do(failReq)
+		if failResp != nil && failResp.Body != nil {
+			if closeErr := failResp.Body.Close(); closeErr != nil {
+				t.Errorf("failResp.Body.Close() error: %v", closeErr)
+			}
+		}
+		if !errors.Is(failErr, netbind.ErrRedirectBlocked) {
+			t.Fatalf("10 redirects err = %v, want %v", failErr, netbind.ErrRedirectBlocked)
+		}
+	})
+
+	t.Run("A to B to A multi-hop redirect strips auth headers on return to origin", func(t *testing.T) {
+		t.Parallel()
+
+		headersAtB := make(chan http.Header, 1)
+		headersAtAFinal := make(chan http.Header, 1)
+
+		var serverBURL string
+		var serverAURL string
+
+		serverA := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/start":
+				http.Redirect(w, r, serverBURL+"/bounce", http.StatusFound)
+			case "/final":
+				headersAtAFinal <- r.Header.Clone()
+				w.WriteHeader(http.StatusOK)
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		t.Cleanup(serverA.Close)
+		serverAURL = serverA.URL
+
+		serverB := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			headersAtB <- r.Header.Clone()
+			http.Redirect(w, r, serverAURL+"/final", http.StatusFound)
+		}))
+		t.Cleanup(serverB.Close)
+		serverBURL = serverB.URL
+
+		pool := x509.NewCertPool()
+		pool.AddCert(serverA.Certificate())
+		pool.AddCert(serverB.Certificate())
+
+		client, err := netbind.NewUpstreamClient(netbind.UpstreamConfig{
+			AllowCrossHostHTTPSRedirects: true,
+			RootCAs:                      pool,
+			DialTimeout:                  2 * time.Second,
+			TLSHandshakeTimeout:          2 * time.Second,
+			ResponseHeaderTimeout:        2 * time.Second,
+		})
+		if err != nil {
+			t.Fatalf("NewUpstreamClient() unexpected error: %v", err)
+		}
+
+		req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, serverA.URL+"/start", nil)
+		if err != nil {
+			t.Fatalf("NewRequestWithContext() error: %v", err)
+		}
+		req.Header.Set("Authorization", "Bearer top-secret-token")
+		req.Header.Set("X-Api-Key", "secret-api-key")
+		req.Header.Set("Cookie", "session=secret-cookie")
+		req.Header.Set("Accept", "application/json")
+
+		resp, doErr := client.Do(req)
+		if doErr != nil {
+			t.Fatalf("client.Do(A->B->A) unexpected error: %v", doErr)
+		}
+		if closeErr := resp.Body.Close(); closeErr != nil {
+			t.Errorf("resp.Body.Close() error: %v", closeErr)
+		}
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("status = %d, want 200", resp.StatusCode)
+		}
+
+		gotB := <-headersAtB
+		gotAFinal := <-headersAtAFinal
+		for _, hdr := range []string{"Authorization", "X-Api-Key", "Cookie"} {
+			if val := gotB.Get(hdr); val != "" {
+				t.Errorf("hop B retained auth header %s=%q", hdr, val)
+			}
+			if val := gotAFinal.Get(hdr); val != "" {
+				t.Errorf("return hop A /final retained auth header %s=%q", hdr, val)
+			}
+		}
+		if gotAccept := gotAFinal.Get("Accept"); gotAccept != "application/json" {
+			t.Errorf("return hop A /final Accept = %q, want application/json", gotAccept)
+		}
+	})
+
+	t.Run("A to B to A to A multi-hop redirect keeps auth headers stripped on final origin hop", func(t *testing.T) {
+		t.Parallel()
+
+		headersAtB := make(chan http.Header, 1)
+		headersAtAReturn := make(chan http.Header, 1)
+		headersAtAFinal := make(chan http.Header, 1)
+
+		var serverBURL string
+		var serverAURL string
+
+		serverA := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/start":
+				http.Redirect(w, r, serverBURL+"/bounce", http.StatusFound)
+			case "/return":
+				headersAtAReturn <- r.Header.Clone()
+				http.Redirect(w, r, serverAURL+"/final", http.StatusFound)
+			case "/final":
+				headersAtAFinal <- r.Header.Clone()
+				w.WriteHeader(http.StatusOK)
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		t.Cleanup(serverA.Close)
+		serverAURL = serverA.URL
+
+		serverB := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			headersAtB <- r.Header.Clone()
+			http.Redirect(w, r, serverAURL+"/return", http.StatusFound)
+		}))
+		t.Cleanup(serverB.Close)
+		serverBURL = serverB.URL
+
+		pool := x509.NewCertPool()
+		pool.AddCert(serverA.Certificate())
+		pool.AddCert(serverB.Certificate())
+
+		client, err := netbind.NewUpstreamClient(netbind.UpstreamConfig{
+			AllowCrossHostHTTPSRedirects: true,
+			RootCAs:                      pool,
+			DialTimeout:                  2 * time.Second,
+			TLSHandshakeTimeout:          2 * time.Second,
+			ResponseHeaderTimeout:        2 * time.Second,
+		})
+		if err != nil {
+			t.Fatalf("NewUpstreamClient() unexpected error: %v", err)
+		}
+
+		req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, serverA.URL+"/start", nil)
+		if err != nil {
+			t.Fatalf("NewRequestWithContext() error: %v", err)
+		}
+		req.Header.Set("Authorization", "Bearer top-secret-token")
+		req.Header.Set("Cookie", "session=secret-cookie")
+		req.Header.Set("X-Api-Key", "secret-api-key")
+		req.Header.Set("Api-Token", "secret-token-header")
+		req.Header.Set("Accept", "application/json")
+
+		resp, doErr := client.Do(req)
+		if doErr != nil {
+			t.Fatalf("client.Do(A->B->A->A) unexpected error: %v", doErr)
+		}
+		if closeErr := resp.Body.Close(); closeErr != nil {
+			t.Errorf("resp.Body.Close() error: %v", closeErr)
+		}
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("status = %d, want 200", resp.StatusCode)
+		}
+
+		gotB := <-headersAtB
+		gotAReturn := <-headersAtAReturn
+		gotAFinal := <-headersAtAFinal
+		for _, hdr := range []string{"Authorization", "Cookie", "X-Api-Key", "Api-Token"} {
+			if val := gotB.Get(hdr); val != "" {
+				t.Errorf("hop B retained auth header %s=%q", hdr, val)
+			}
+			if val := gotAReturn.Get(hdr); val != "" {
+				t.Errorf("return hop A /return retained auth header %s=%q", hdr, val)
+			}
+			if val := gotAFinal.Get(hdr); val != "" {
+				t.Errorf("final hop A /final restored auth header %s=%q", hdr, val)
+			}
+		}
+		if gotAccept := gotAFinal.Get("Accept"); gotAccept != "application/json" {
+			t.Errorf("final hop A /final Accept = %q, want application/json", gotAccept)
+		}
+	})
 }
 
 func TestDownstreamClient_RejectsNonTLSAndInsecureRedirect(t *testing.T) {
@@ -828,4 +1145,117 @@ func TestDownstreamClient_RejectsNonTLSAndInsecureRedirect(t *testing.T) {
 			t.Fatalf("remote err = %v, want %v", remoteErr, netbind.ErrPlainHTTPDisallowed)
 		}
 	})
+}
+
+func TestGuardedTransport_CloseIdleConnections(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name      string
+		newClient func(pool *x509.CertPool) (*http.Client, error)
+	}{
+		{
+			name: "upstream client",
+			newClient: func(pool *x509.CertPool) (*http.Client, error) {
+				return netbind.NewUpstreamClient(netbind.UpstreamConfig{
+					RootCAs:               pool,
+					DialTimeout:           2 * time.Second,
+					TLSHandshakeTimeout:   2 * time.Second,
+					ResponseHeaderTimeout: 2 * time.Second,
+					IdleConnTimeout:       30 * time.Second,
+				})
+			},
+		},
+		{
+			name: "downstream client",
+			newClient: func(pool *x509.CertPool) (*http.Client, error) {
+				return netbind.NewDownstreamClient(netbind.DownstreamConfig{
+					RootCAs:               pool,
+					DialTimeout:           2 * time.Second,
+					TLSHandshakeTimeout:   2 * time.Second,
+					ResponseHeaderTimeout: 2 * time.Second,
+				})
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			idleCh := make(chan struct{}, 1)
+			closedCh := make(chan struct{}, 1)
+
+			srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.WriteHeader(http.StatusOK)
+				if _, err := w.Write([]byte("ok")); err != nil {
+					t.Errorf("w.Write() unexpected error: %v", err)
+				}
+			}))
+			srv.Config.ConnState = func(_ net.Conn, state http.ConnState) {
+				switch state {
+				case http.StateIdle:
+					select {
+					case idleCh <- struct{}{}:
+					default:
+					}
+				case http.StateClosed:
+					select {
+					case closedCh <- struct{}{}:
+					default:
+					}
+				case http.StateNew, http.StateActive, http.StateHijacked:
+				}
+			}
+			srv.StartTLS()
+			t.Cleanup(srv.Close)
+
+			pool := x509.NewCertPool()
+			pool.AddCert(srv.Certificate())
+
+			client, err := tc.newClient(pool)
+			if err != nil {
+				t.Fatalf("newClient() unexpected error: %v", err)
+			}
+
+			req, reqErr := http.NewRequestWithContext(t.Context(), http.MethodGet, srv.URL+"/ping", nil)
+			if reqErr != nil {
+				t.Fatalf("NewRequestWithContext() unexpected error: %v", reqErr)
+			}
+
+			resp, doErr := client.Do(req)
+			if doErr != nil {
+				t.Fatalf("client.Do() unexpected error: %v", doErr)
+			}
+			if _, copyErr := io.Copy(io.Discard, resp.Body); copyErr != nil {
+				t.Fatalf("io.Copy(resp.Body) unexpected error: %v", copyErr)
+			}
+			if closeErr := resp.Body.Close(); closeErr != nil {
+				t.Fatalf("resp.Body.Close() unexpected error: %v", closeErr)
+			}
+			if resp.StatusCode != http.StatusOK {
+				t.Fatalf("status = %d, want 200", resp.StatusCode)
+			}
+
+			select {
+			case <-idleCh:
+			case <-time.After(3 * time.Second):
+				t.Fatal("timed out waiting for keep-alive connection to enter StateIdle")
+			}
+
+			select {
+			case <-closedCh:
+				t.Fatal("connection closed unexpectedly before CloseIdleConnections()")
+			default:
+			}
+
+			client.CloseIdleConnections()
+
+			select {
+			case <-closedCh:
+			case <-time.After(3 * time.Second):
+				t.Fatal("timed out waiting for CloseIdleConnections() to close idle connection")
+			}
+		})
+	}
 }

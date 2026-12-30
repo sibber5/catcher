@@ -88,6 +88,15 @@ func newRailProbeCmd(rootOpts *rootOptions) *cobra.Command {
 				return newUsageError(fmt.Errorf("--passes must be positive (got %d)", passes))
 			}
 
+			gtfsZip = strings.TrimSpace(gtfsZip)
+			stopsFile = strings.TrimSpace(stopsFile)
+			if cmd.Flags().Changed("gtfs-zip") && (gtfsZip == "" || filepath.Clean(gtfsZip) == ".") {
+				return newUsageError(errors.New("--gtfs-zip must not be empty"))
+			}
+			if cmd.Flags().Changed("stops-file") && (stopsFile == "" || filepath.Clean(stopsFile) == ".") {
+				return newUsageError(errors.New("--stops-file path must not be empty"))
+			}
+
 			stations, err := loadRailStations(gtfsZip, stopsFile)
 			if err != nil {
 				return scrubError(err, apiKey, requestorRef)
@@ -109,7 +118,11 @@ func newRailProbeCmd(rootOpts *rootOptions) *cobra.Command {
 				Passes: passes,
 			})
 			if err != nil {
-				return scrubError(err, apiKey, requestorRef)
+				scrubbed := scrubError(err, apiKey, requestorRef)
+				if errors.Is(err, probe.ErrRailRateExceeded) {
+					return newUsageError(scrubbed)
+				}
+				return scrubbed
 			}
 			for i := range report.Errors {
 				report.Errors[i] = scrubSecrets(report.Errors[i], apiKey, requestorRef)

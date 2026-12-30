@@ -14,7 +14,6 @@ import (
 	"time"
 
 	"github.com/sibber5/catcher/services/relay/internal/gtfs"
-	"github.com/sibber5/catcher/services/relay/internal/netbind"
 	"github.com/sibber5/catcher/services/relay/internal/siri"
 )
 
@@ -30,6 +29,10 @@ const (
 	bytesPerDecimalGB = 1_000_000_000.0
 	maxRecordedErrors = 20
 )
+
+// ErrRailRateExceeded is returned when the requested station count and pass
+// window exceed MaxRailRequestsPerSecond.
+var ErrRailRateExceeded = errors.New("probe rail: request rate exceeds safety cap")
 
 // RailProbeOptions configures RunRailProbe.
 type RailProbeOptions struct {
@@ -129,8 +132,8 @@ func RunRailProbe(ctx context.Context, transport siri.Transport, stations []gtfs
 
 	rate := float64(len(stopCodes)) / opts.Window.Seconds()
 	if rate > MaxRailRequestsPerSecond {
-		return RailProbeReport{}, fmt.Errorf("probe: rail request rate %.3f req/s exceeds hard cap %.1f req/s (%d stations / %s)",
-			rate, MaxRailRequestsPerSecond, len(stopCodes), opts.Window)
+		return RailProbeReport{}, fmt.Errorf("%w: %.3f req/s exceeds hard cap %.1f req/s (%d stations / %s)",
+			ErrRailRateExceeded, rate, MaxRailRequestsPerSecond, len(stopCodes), opts.Window)
 	}
 
 	passes := opts.Passes
@@ -142,6 +145,7 @@ func RunRailProbe(ctx context.Context, transport siri.Transport, stations []gtfs
 		maxBytes = defaultMaxDecompressedBytes
 	}
 
+	redact := transportRedactor(transport)
 	step := opts.Window / time.Duration(len(stopCodes))
 	minAllowedGap := time.Duration(math.Floor(float64(time.Second)/MaxRailRequestsPerSecond)) - time.Millisecond
 
@@ -183,6 +187,10 @@ func RunRailProbe(ctx context.Context, transport siri.Transport, stations []gtfs
 				}
 			}
 
+			if err := ctx.Err(); err != nil {
+				return report, err
+			}
+
 			reqStart := time.Now()
 			if !prevReqStart.IsZero() && reqStart.Sub(prevReqStart) < minAllowedGap {
 				report.RateLimitViolations++
@@ -205,7 +213,7 @@ func RunRailProbe(ctx context.Context, transport siri.Transport, stations []gtfs
 				if statusErr, ok := errors.AsType[*siri.HTTPStatusError](reqErr); ok && statusErr.StatusCode == http.StatusTooManyRequests {
 					report.RateLimitCount++
 				}
-				safeMsg := netbind.SafeError(reqErr)
+				safeMsg := safeProbeError(reqErr, redact)
 				if len(report.Errors) < maxRecordedErrors {
 					report.Errors = append(report.Errors, fmt.Sprintf("pass=%d stop=%s: %s", pass, stopCode, safeMsg))
 				}
@@ -225,8 +233,8 @@ func RunRailProbe(ctx context.Context, transport siri.Transport, stations []gtfs
 				var etaTime time.Time
 				hasETA := false
 				if etaRaw != "" {
-					report.VisitsWithExpectedArrival++
 					if parsed, parseErr := time.Parse(time.RFC3339, etaRaw); parseErr == nil {
+						report.VisitsWithExpectedArrival++
 						etaTime = parsed
 						hasETA = true
 					}
@@ -296,11 +304,11 @@ func fetchRailStation(ctx context.Context, transport siri.Transport, stopCode st
 
 	decodedCounter := &countingReader{r: decoded}
 	visits, parseErr := parseTransportVisits(transport, resp.ContentType, decodedCounter)
-	drainErr := drainAll(decodedCounter)
 	if parseErr != nil {
+		drainIgnore(wireCounter)
 		return nil, wireCounter.n, decodedCounter.n, fetchedAt, parseErr
 	}
-	if drainErr != nil {
+	if drainErr := drainAll(decodedCounter); drainErr != nil {
 		return nil, wireCounter.n, decodedCounter.n, fetchedAt, drainErr
 	}
 	return visits, wireCounter.n, decodedCounter.n, fetchedAt, nil
@@ -362,8 +370,18 @@ func (r RailProbeReport) FormatMarkdown() string {
 		r.DisappearanceLagStats.Samples, r.DisappearanceLagStats.EarlyDisappearances)
 	buf = fmt.Appendf(buf, "| Disappearance Lag min / median / p90 (s) | %.1f / %.1f / %.1f |\n",
 		r.DisappearanceLagStats.MinSec, r.DisappearanceLagStats.MedianSec, r.DisappearanceLagStats.P90Sec)
+	buf = fmt.Appendf(buf, "| Total Wire / Decoded Bytes | %d / %d |\n", r.TotalCompressedBytes, r.TotalUncompressedBytes)
 	buf = fmt.Appendf(buf, "| Avg Compressed Bytes / Req | %.1f |\n", r.AvgBytesPerRequest)
 	buf = fmt.Appendf(buf, "| Projected Monthly Egress (GB/mo) | %.3f (budget <%.1f, within=%t) |\n",
 		r.ProjectedMonthlyEgressGB, MonthlyRailEgressBudgetGB, r.WithinEgressBudget)
+	if len(r.Errors) > 0 {
+		buf = fmt.Appendf(buf, "\n### Errors\n\n")
+		for _, errMsg := range r.Errors {
+			buf = fmt.Appendf(buf, "- %s\n", collapseMarkdownLine(errMsg))
+		}
+		if omitted := r.ErrorCount - len(r.Errors); omitted > 0 {
+			buf = fmt.Appendf(buf, "- ... and %d additional errors omitted\n", omitted)
+		}
+	}
 	return string(buf)
 }

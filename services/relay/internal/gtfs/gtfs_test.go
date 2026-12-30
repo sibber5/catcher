@@ -16,6 +16,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -468,7 +469,9 @@ func TestFetcher_NewFetcherValidation(t *testing.T) {
 		{name: "nil client", client: nil, primaryURL: gtfs.DefaultPrimaryURL, threshold: 3},
 		{name: "empty primaryURL", client: client, primaryURL: "   ", threshold: 3},
 		{name: "ftp primaryURL", client: client, primaryURL: "ftp://example.com/a.zip", threshold: 3},
+		{name: "port-only primaryURL", client: client, primaryURL: "https://:443/gtfs.zip", threshold: 3},
 		{name: "invalid fallbackURL", client: client, primaryURL: gtfs.DefaultPrimaryURL, fallbackURL: "not-a-url", threshold: 3},
+		{name: "port-only fallbackURL", client: client, primaryURL: gtfs.DefaultPrimaryURL, fallbackURL: "https://:8443/mdb.zip", threshold: 3},
 		{name: "negative threshold", client: client, primaryURL: gtfs.DefaultPrimaryURL, threshold: -1},
 	}
 
@@ -566,9 +569,9 @@ func TestExtractRailStops_FilePathAndErrors(t *testing.T) {
 		t.Fatalf("os.WriteFile() error = %v", writeErr)
 	}
 
-	stations, err := gtfs.ExtractRailStops(zipPath)
+	stations, err := gtfs.ExtractRailStops("  " + zipPath + "  ")
 	if err != nil {
-		t.Fatalf("ExtractRailStops() error = %v", err)
+		t.Fatalf("ExtractRailStops(whitespace-padded) error = %v", err)
 	}
 	if len(stations) != 1 || stations[0].StopCode != "37000" {
 		t.Fatalf("ExtractRailStops() = %+v, want 1 station with StopCode 37000", stations)
@@ -846,4 +849,155 @@ func TestFetcher_PrimaryBodyTracking(t *testing.T) {
 			t.Fatalf("after clean EOF: failures = %d, want 0", got)
 		}
 	})
+}
+
+func TestExtractRailStops_RejectsNonFiniteCoordinates(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name string
+		lat  string
+		lon  string
+	}{
+		{name: "NaN lat", lat: "NaN", lon: "34.7931"},
+		{name: "Inf lat", lat: "+Inf", lon: "34.7931"},
+		{name: "NaN lon", lat: "32.0736", lon: "NaN"},
+		{name: "-Inf lon", lat: "32.0736", lon: "-Inf"},
+		{name: "lat > 90", lat: "90.1", lon: "34.7931"},
+		{name: "lat < -90", lat: "-91.0", lon: "34.7931"},
+		{name: "lon > 180", lat: "32.0736", lon: "180.1"},
+		{name: "lon < -180", lat: "32.0736", lon: "-181.0"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			zipBytes := buildSyntheticGTFSZip(t, map[string]string{
+				"routes.txt":     "route_id,route_type\nR1,2\n",
+				"trips.txt":      "route_id,trip_id\nR1,T1\n",
+				"stop_times.txt": "trip_id,stop_id\nT1,S1\n",
+				"stops.txt":      "stop_id,stop_code,stop_name,stop_lat,stop_lon\nS1,37000,Tel Aviv," + tc.lat + "," + tc.lon + "\n",
+			})
+			if _, err := gtfs.ExtractRailStopsFromReader(bytes.NewReader(zipBytes), int64(len(zipBytes))); err == nil {
+				t.Fatalf("ExtractRailStopsFromReader(%s) = nil, want error", tc.name)
+			}
+		})
+	}
+}
+
+func TestFetcher_ConcurrentFetchAndBodyTrackingRaceSafe(t *testing.T) {
+	t.Parallel()
+
+	var seq atomic.Int32
+	client := &http.Client{
+		Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			if strings.Contains(req.URL.Host, "fallback") {
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{},
+					Body:       io.NopCloser(strings.NewReader("fallback-body")),
+					Request:    req,
+				}, nil
+			}
+			switch seq.Add(1) % 4 {
+			case 0:
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{},
+					Body:       &scriptedBody{payload: []byte("ok-body")},
+					Request:    req,
+				}, nil
+			case 1:
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{},
+					Body: &scriptedBody{
+						payload: []byte("partial"),
+						readErr: io.ErrUnexpectedEOF,
+					},
+					Request: req,
+				}, nil
+			case 2:
+				return &http.Response{
+					StatusCode: http.StatusServiceUnavailable,
+					Header:     http.Header{},
+					Body:       io.NopCloser(strings.NewReader("503")),
+					Request:    req,
+				}, nil
+			default:
+				return &http.Response{
+					StatusCode: http.StatusNotModified,
+					Header:     http.Header{},
+					Body:       io.NopCloser(strings.NewReader("")),
+					Request:    req,
+				}, nil
+			}
+		}),
+	}
+
+	fetcher, err := gtfs.NewFetcher(client, "https://primary.example.test/gtfs.zip", "https://fallback.example.test/mdb.zip", 2)
+	if err != nil {
+		t.Fatalf("NewFetcher() error = %v", err)
+	}
+
+	const workers = 8
+	const iters = 15
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	for w := range workers {
+		go func(id int) {
+			defer wg.Done()
+			for i := range iters {
+				_ = fetcher.ConsecutivePrimaryFailures()
+				res, fetchErr := fetcher.Fetch(t.Context(), `"etag"`, "")
+				if fetchErr != nil {
+					continue
+				}
+				if res.Body != nil {
+					if (id+i)%5 == 0 {
+						// Early close before EOF.
+						var one [1]byte
+						if _, readErr := res.Body.Read(one[:]); readErr != nil && !errors.Is(readErr, io.EOF) && !errors.Is(readErr, io.ErrUnexpectedEOF) {
+							t.Errorf("early Read() unexpected error = %v", readErr)
+						}
+						if closeErr := res.Body.Close(); closeErr != nil {
+							t.Errorf("early Close() error = %v", closeErr)
+						}
+					} else {
+						if _, readErr := io.ReadAll(res.Body); readErr != nil && !errors.Is(readErr, io.ErrUnexpectedEOF) {
+							t.Errorf("ReadAll() unexpected error = %v", readErr)
+						}
+						if closeErr := res.Body.Close(); closeErr != nil {
+							t.Errorf("Close() error = %v", closeErr)
+						}
+					}
+				}
+			}
+		}(w)
+	}
+	wg.Wait()
+
+	if failures := fetcher.ConsecutivePrimaryFailures(); failures < 0 {
+		t.Fatalf("ConsecutivePrimaryFailures() = %d, want >= 0", failures)
+	}
+}
+
+func TestFetcher_NilReceiverGuard(t *testing.T) {
+	t.Parallel()
+
+	var f *gtfs.Fetcher
+	if got := f.ConsecutivePrimaryFailures(); got != 0 {
+		t.Fatalf("(*Fetcher)(nil).ConsecutivePrimaryFailures() = %d, want 0", got)
+	}
+	if _, err := f.Fetch(t.Context(), "", ""); err == nil {
+		t.Fatal("(*Fetcher)(nil).Fetch() = nil, want error")
+	}
+
+	var zero gtfs.Fetcher
+	if _, err := zero.Fetch(t.Context(), "", ""); err == nil {
+		t.Fatal("(&Fetcher{}).Fetch() = nil, want error")
+	}
+	if got := zero.ConsecutivePrimaryFailures(); got != 0 {
+		t.Fatalf("(&Fetcher{}).ConsecutivePrimaryFailures() = %d, want 0", got)
+	}
 }

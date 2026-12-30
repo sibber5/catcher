@@ -104,6 +104,9 @@ func RunGTFSAudit(ctx context.Context, cfg GTFSAuditConfig, primaryClient, fallb
 
 	var lastETag, lastModified string
 	for i := 1; i <= attempts; i++ {
+		if ctx.Err() != nil {
+			return report, ctx.Err()
+		}
 		res := runSingleGTFSAttempt(ctx, fetcher, i)
 		if res.HasETag {
 			report.ETagPresent = true
@@ -115,18 +118,24 @@ func RunGTFSAudit(ctx context.Context, cfg GTFSAuditConfig, primaryClient, fallb
 		}
 		report.Attempts = append(report.Attempts, res)
 		if ctx.Err() != nil {
-			break
+			return report, ctx.Err()
 		}
 	}
 
-	if ctx.Err() == nil && (lastETag != "" || lastModified != "") {
+	if lastETag != "" || lastModified != "" {
 		report.ConditionalCheckAttempted = true
 		auditGTFSConditional(ctx, fetcher, lastETag, lastModified, &report)
+		if ctx.Err() != nil {
+			return report, ctx.Err()
+		}
 	}
 
-	if ctx.Err() == nil && strings.TrimSpace(cfg.FallbackURL) != "" {
+	if strings.TrimSpace(cfg.FallbackURL) != "" {
 		report.FallbackAttempted = true
 		auditGTFSFallback(ctx, fallbackClient, cfg.FallbackURL, &report)
+		if ctx.Err() != nil {
+			return report, ctx.Err()
+		}
 	}
 
 	return report, nil
@@ -256,15 +265,15 @@ func (r GTFSAuditReport) FormatMarkdown() string {
 			shaShort = shaShort[:12]
 		}
 		buf = fmt.Appendf(buf, "| %d | %d | %d | %.1f | %t | %t | `%s` | %s |\n",
-			a.Attempt, a.StatusCode, a.Bytes, a.DurationMs, a.HasETag, a.HasLastModified, shaShort, a.Error)
+			a.Attempt, a.StatusCode, a.Bytes, a.DurationMs, a.HasETag, a.HasLastModified, markdownCell(shaShort), markdownCell(a.Error))
 	}
 	buf = fmt.Appendf(buf, "\n| Check | Attempted | Result | Status | Notes |\n")
 	buf = fmt.Appendf(buf, "| :--- | :---: | :---: | :---: | :--- |\n")
 	buf = fmt.Appendf(buf, "| Conditional `304 Not Modified` | %t | %t | %d | %s |\n",
-		r.ConditionalCheckAttempted, r.Conditional304Supported, r.ConditionalStatusCode, r.ConditionalError)
+		r.ConditionalCheckAttempted, r.Conditional304Supported, r.ConditionalStatusCode, markdownCell(r.ConditionalError))
 	if r.FallbackAttempted || r.FallbackURL != "" {
 		buf = fmt.Appendf(buf, "| Fallback Reachability (`%s`) | %t | %t | %d | bytes=%d duration=%.1fms %s |\n",
-			r.FallbackURL, r.FallbackAttempted, r.FallbackReachable, r.FallbackStatusCode, r.FallbackBytes, r.FallbackDurationMs, r.FallbackError)
+			markdownCell(r.FallbackURL), r.FallbackAttempted, r.FallbackReachable, r.FallbackStatusCode, r.FallbackBytes, r.FallbackDurationMs, markdownCell(r.FallbackError))
 	}
 	return string(buf)
 }

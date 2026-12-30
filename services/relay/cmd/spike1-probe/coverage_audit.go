@@ -5,6 +5,7 @@ package main
 
 import (
 	"errors"
+	"strings"
 
 	"github.com/spf13/cobra"
 
@@ -32,6 +33,7 @@ func newCoverageAuditCmd(rootOpts *rootOptions) *cobra.Command {
 				detailLevelParam = siri.DefaultDetailLevelParam
 			}
 
+			gtfsZip = strings.TrimSpace(gtfsZip)
 			if jsonURL == "" {
 				return newUsageError(errors.New("--json-url (or CATCHER_RELAY_SIRI_URL) is required"))
 			}

@@ -144,6 +144,16 @@ type guardedRoundTripper struct {
 
 var _ http.RoundTripper = (*guardedRoundTripper)(nil)
 
+// CloseIdleConnections forwards idle-connection cleanup to the underlying transport.
+func (g *guardedRoundTripper) CloseIdleConnections() {
+	if g == nil || g.base == nil {
+		return
+	}
+	if ci, ok := g.base.(interface{ CloseIdleConnections() }); ok {
+		ci.CloseIdleConnections()
+	}
+}
+
 func (g *guardedRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
 	if req == nil || req.URL == nil {
 		return nil, errors.New("netbind: request URL is nil")
@@ -214,7 +224,14 @@ func upstreamCheckRedirect(allowCrossHostHTTPS bool) func(*http.Request, []*http
 		if via[0] != nil && via[0].URL != nil {
 			originHost = via[0].URL.Host
 		}
-		if !sameHost || !strings.EqualFold(originHost, req.URL.Host) {
+		leftOrigin := !sameHost || !strings.EqualFold(originHost, req.URL.Host)
+		for _, hop := range via[1:] {
+			if hop == nil || hop.URL == nil || !strings.EqualFold(originHost, hop.URL.Host) {
+				leftOrigin = true
+				break
+			}
+		}
+		if leftOrigin {
 			stripCrossHostAuthHeaders(req.Header)
 		}
 

@@ -27,6 +27,10 @@ const (
 	earthRadiusMeter    = 6_371_000.0
 	maxSynthVelocityKmh = 160.0
 	seedStreamSalt      = uint64(0x9e3779b97f4a7c15)
+
+	// MaxSynthJitterSec caps SynthOptions.JitterSec at 24 hours to prevent
+	// signed integer overflow in 2*JitterSec+1 and absurd timestamp shifts.
+	MaxSynthJitterSec = 24 * 60 * 60
 )
 
 // SynthOptions configures GenerateSyntheticSIRI.
@@ -57,8 +61,8 @@ func (s SynthSummary) FormatMarkdown() string {
 	buf = fmt.Appendf(buf, "## Synthetic MOT SIRI-SM v2.8 Fixture\n\n")
 	buf = fmt.Appendf(buf, "| Metric | Value |\n")
 	buf = fmt.Appendf(buf, "| :--- | :--- |\n")
-	buf = fmt.Appendf(buf, "| Target Time | `%s` |\n", s.TargetTime)
-	buf = fmt.Appendf(buf, "| Active Service Dates | `%s` |\n", strings.Join(s.ActiveServiceDates, ", "))
+	buf = fmt.Appendf(buf, "| Target Time | `%s` |\n", markdownCell(s.TargetTime))
+	buf = fmt.Appendf(buf, "| Active Service Dates | `%s` |\n", markdownCell(strings.Join(s.ActiveServiceDates, ", ")))
 	buf = fmt.Appendf(buf, "| Active Trips Total | %d |\n", s.ActiveTripsTotal)
 	buf = fmt.Appendf(buf, "| Trips Emitted | %d (max=%d) |\n", s.TripsEmitted, s.MaxTrips)
 	buf = fmt.Appendf(buf, "| Shape Interpolated | %d |\n", s.ShapeInterpolated)
@@ -201,8 +205,8 @@ func GenerateSyntheticSIRI(gtfsZipPath string, opts SynthOptions) (payload []byt
 	if opts.MaxTrips < 0 {
 		return nil, SynthSummary{}, errors.New("probe: MaxTrips must not be negative")
 	}
-	if opts.JitterSec < 0 {
-		return nil, SynthSummary{}, errors.New("probe: JitterSec must not be negative")
+	if opts.JitterSec < 0 || opts.JitterSec > MaxSynthJitterSec {
+		return nil, SynthSummary{}, fmt.Errorf("probe: JitterSec must be between 0 and %d (got %d)", MaxSynthJitterSec, opts.JitterSec)
 	}
 
 	maxTrips := opts.MaxTrips
@@ -447,7 +451,7 @@ func buildCandidate(
 	usedShape := false
 
 	if hasShape {
-		lat, lon, bearing, velocityKmh = interpolateAlongShape(shapePts, firstST, prevST, nextST, lastST, effectiveOffset, firstDep, lastArr)
+		lat, lon, bearing, velocityKmh = interpolateAlongShape(shapePts, firstST, prevST, nextST, lastST, effectiveOffset, firstDep, lastArr, tripHaversineMeters(stList, stops))
 		usedShape = true
 	} else {
 		lat, lon, bearing, velocityKmh = interpolateStraightLine(prevStop, nextStop, prevST, nextST, effectiveOffset)
@@ -480,17 +484,24 @@ func dwellForwardBearing(stList []synthStopTime, k int, stops map[string]synthSt
 	if len(shapePts) >= 2 && st.hasDist {
 		firstST := stList[0]
 		lastST := stList[len(stList)-1]
+		tripHaversine := tripHaversineMeters(stList, stops)
 		if shapeHasMonotonicDist(shapePts) {
-			if mapper, ok := newShapeDistMapper(shapePts, st.shapeDist, firstST, lastST); ok {
+			if mapper, ok := newShapeDistMapper(shapePts, st.shapeDist, st.shapeDist, firstST, lastST, tripHaversine); ok {
 				mapped := mapper.mapDist(st.shapeDist)
-				idx, _ := locateOnShapeDist(shapePts, mapped)
+				idx, frac := locateOnShapeDist(shapePts, mapped)
+				if frac >= 1.0 && idx+1 < len(shapePts)-1 {
+					idx++
+				}
 				return bearingAlongShape(shapePts, idx)
 			}
 		}
 		totalCum := shapePts[len(shapePts)-1].cumDist
 		if totalCum > 0 {
-			if targetCum, _, _, ok := mapStopDistToCumDist(st.shapeDist, st.shapeDist, st.shapeDist, lastST, totalCum); ok {
-				idx, _ := locateOnCumDist(shapePts, targetCum)
+			if targetCum, _, _, ok := mapStopDistToCumDist(st.shapeDist, st.shapeDist, st.shapeDist, firstST, lastST, totalCum, tripHaversine); ok {
+				idx, frac := locateOnCumDist(shapePts, targetCum)
+				if frac >= 1.0 && idx+1 < len(shapePts)-1 {
+					idx++
+				}
 				return bearingAlongShape(shapePts, idx)
 			}
 		}
@@ -576,7 +587,53 @@ func (m shapeDistMapper) mapDist(d float64) float64 {
 	return min(max(m.minD+(d-m.stopStart)*m.scale, m.minD), m.maxD)
 }
 
-func newShapeDistMapper(pts []synthShapePoint, nextDist float64, firstST, lastST synthStopTime) (shapeDistMapper, bool) {
+func tripHaversineMeters(stList []synthStopTime, stops map[string]synthStop) float64 {
+	if len(stList) < 2 || len(stops) == 0 {
+		return 0
+	}
+	var total float64
+	var prev synthStop
+	hasPrev := false
+	for _, st := range stList {
+		cur, ok := stops[st.stopID]
+		if !ok {
+			continue
+		}
+		if hasPrev {
+			total += haversineMeters(prev.lat, prev.lon, cur.lat, cur.lon)
+		}
+		prev = cur
+		hasPrev = true
+	}
+	return total
+}
+
+func isDirectShapeDistConsistent(pts []synthShapePoint, startD, endD, tripHaversine float64) bool {
+	if tripHaversine > 0 {
+		mappedShapeMeters := cumDistAtShapeDist(pts, endD) - cumDistAtShapeDist(pts, startD)
+		return mappedShapeMeters >= 0.5*tripHaversine
+	}
+	return false
+}
+
+func isDirectCumDistMeters(firstST synthStopTime, refTotal, tripHaversine float64) bool {
+	if tripHaversine <= 0 {
+		return false
+	}
+	var stopStart float64
+	if firstST.hasDist {
+		stopStart = firstST.shapeDist
+	}
+	stopSpan := refTotal - stopStart
+	return stopSpan >= 0.5*tripHaversine
+}
+
+func newShapeDistMapper(
+	pts []synthShapePoint,
+	prevDist, nextDist float64,
+	firstST, lastST synthStopTime,
+	tripHaversine float64,
+) (shapeDistMapper, bool) {
 	minD := pts[0].dist
 	maxD := pts[len(pts)-1].dist
 	shapeSpan := maxD - minD
@@ -591,12 +648,36 @@ func newShapeDistMapper(pts []synthShapePoint, nextDist float64, firstST, lastST
 
 	if lastST.hasDist {
 		stopEnd := max(lastST.shapeDist, nextDist)
+		if !firstST.hasDist && prevDist >= minD && stopEnd <= maxD+0.5*shapeSpan {
+			directRatio := (stopEnd - minD) / shapeSpan
+			if directRatio >= 0.5 && directRatio <= 1.5 {
+				return shapeDistMapper{
+					minD:   minD,
+					maxD:   maxD,
+					direct: true,
+				}, true
+			}
+			if stopEnd <= maxD+0.05*shapeSpan && isDirectShapeDistConsistent(pts, minD, stopEnd, tripHaversine) {
+				return shapeDistMapper{
+					minD:   minD,
+					maxD:   maxD,
+					direct: true,
+				}, true
+			}
+		}
 		stopSpan := stopEnd - stopStart
 		if stopSpan <= 0 {
 			return shapeDistMapper{}, false
 		}
 		ratio := stopSpan / shapeSpan
 		if stopStart >= minD && stopEnd <= maxD+0.5*shapeSpan && ratio >= 0.5 && ratio <= 1.5 {
+			return shapeDistMapper{
+				minD:   minD,
+				maxD:   maxD,
+				direct: true,
+			}, true
+		}
+		if stopStart >= minD && stopEnd <= maxD+0.05*shapeSpan && isDirectShapeDistConsistent(pts, stopStart, stopEnd, tripHaversine) {
 			return shapeDistMapper{
 				minD:   minD,
 				maxD:   maxD,
@@ -611,7 +692,7 @@ func newShapeDistMapper(pts []synthShapePoint, nextDist float64, firstST, lastST
 		}, true
 	}
 
-	if nextDist >= minD && nextDist <= maxD+0.5*shapeSpan && (!firstST.hasDist || firstST.shapeDist >= minD) {
+	if prevDist >= minD && nextDist >= minD && nextDist <= maxD+0.5*shapeSpan && (!firstST.hasDist || firstST.shapeDist >= minD) {
 		return shapeDistMapper{
 			minD:   minD,
 			maxD:   maxD,
@@ -621,15 +702,21 @@ func newShapeDistMapper(pts []synthShapePoint, nextDist float64, firstST, lastST
 	return shapeDistMapper{}, false
 }
 
-func mapStopDistToCumDist(distVal, prevDist, nextDist float64, lastST synthStopTime, totalCumDist float64) (targetCum, prevCum, nextCum float64, ok bool) {
+func mapStopDistToCumDist(
+	distVal, prevDist, nextDist float64,
+	firstST, lastST synthStopTime,
+	totalCumDist, tripHaversine float64,
+) (targetCum, prevCum, nextCum float64, ok bool) {
 	if totalCumDist <= 0 {
 		return 0, 0, 0, false
 	}
 	if lastST.hasDist && lastST.shapeDist > 0 {
 		refTotal := max(lastST.shapeDist, nextDist)
 		// Treat stop_times shape_dist_traveled as meters directly when consistent with
-		// cumulative Haversine shape length; otherwise scale proportionally.
-		if refTotal >= 0.5*totalCumDist && refTotal <= 1.5*totalCumDist {
+		// cumulative Haversine shape length or verified against inter-stop Haversine span
+		// (preserving in-range short-turn trips on shared shapes); otherwise scale proportionally.
+		if (refTotal >= 0.5*totalCumDist && refTotal <= 1.5*totalCumDist) ||
+			(refTotal <= 1.05*totalCumDist && isDirectCumDistMeters(firstST, refTotal, tripHaversine)) {
 			return min(max(distVal, 0), totalCumDist),
 				min(max(prevDist, 0), totalCumDist),
 				min(max(nextDist, 0), totalCumDist),
@@ -677,6 +764,7 @@ func interpolateAlongShape(
 	pts []synthShapePoint,
 	firstST, prevST, nextST, lastST synthStopTime,
 	effectiveOffset, firstDep, lastArr time.Duration,
+	tripHaversine float64,
 ) (lat, lon, bearing, velocityKmh float64) {
 	totalCumDist := pts[len(pts)-1].cumDist
 	segFrac := segmentFraction(effectiveOffset, prevST.departure, nextST.arrival)
@@ -690,7 +778,7 @@ func interpolateAlongShape(
 
 	if prevST.hasDist && nextST.hasDist && nextST.shapeDist >= prevST.shapeDist {
 		if shapeHasMonotonicDist(pts) {
-			if mapper, ok := newShapeDistMapper(pts, nextST.shapeDist, firstST, lastST); ok {
+			if mapper, ok := newShapeDistMapper(pts, prevST.shapeDist, nextST.shapeDist, firstST, lastST, tripHaversine); ok {
 				prevD := mapper.mapDist(prevST.shapeDist)
 				nextD := mapper.mapDist(nextST.shapeDist)
 				distVal := min(max(prevD+segFrac*(nextD-prevD), mapper.minD), mapper.maxD)
@@ -705,7 +793,7 @@ func interpolateAlongShape(
 		}
 		if !located && totalCumDist > 0 {
 			distVal := prevST.shapeDist + segFrac*(nextST.shapeDist-prevST.shapeDist)
-			if targetCum, prevCum, nextCum, ok := mapStopDistToCumDist(distVal, prevST.shapeDist, nextST.shapeDist, lastST, totalCumDist); ok {
+			if targetCum, prevCum, nextCum, ok := mapStopDistToCumDist(distVal, prevST.shapeDist, nextST.shapeDist, firstST, lastST, totalCumDist, tripHaversine); ok {
 				idx, frac = locateOnCumDist(pts, targetCum)
 				segDistMeters = max(nextCum-prevCum, 0)
 				hasSegDist = true
@@ -801,6 +889,9 @@ func initialBearingDeg(lat1, lon1, lat2, lon2 float64) float64 {
 }
 
 func formatSIRIBearing(deg float64) string {
+	if math.IsNaN(deg) || math.IsInf(deg, 0) {
+		return "0.0"
+	}
 	norm := math.Mod(deg, 360.0)
 	if norm < 0 {
 		norm += 360.0

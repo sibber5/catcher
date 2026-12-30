@@ -40,7 +40,10 @@ type JSONGetTransport struct {
 	detailLevelParam string
 }
 
-var _ Transport = (*JSONGetTransport)(nil)
+var (
+	_ Transport      = (*JSONGetTransport)(nil)
+	_ SecretRedactor = (*JSONGetTransport)(nil)
+)
 
 // NewJSONGetTransport normalizes baseURL to end with /2.8/json and returns a
 // transport using the caller-supplied HTTP client and DefaultDetailLevelParam.
@@ -144,6 +147,19 @@ func (t *JSONGetTransport) Name() string {
 	return jsonGetTransportName
 }
 
+// RedactSecrets replaces the transport API key (both raw and query-escaped
+// forms) in msg with REDACTED.
+func (t *JSONGetTransport) RedactSecrets(msg string) string {
+	if t == nil {
+		return msg
+	}
+	cleaned := msg
+	if escaped := url.QueryEscape(t.apiKey); escaped != "" && escaped != t.apiKey {
+		cleaned = strings.ReplaceAll(cleaned, escaped, redactedToken)
+	}
+	return redactSecret(cleaned, t.apiKey)
+}
+
 // FetchAllActiveTrips fetches the full active-trips snapshot using
 // MonitoringRef=AllActiveTripsFilter without forbidden narrowing parameters.
 func (t *JSONGetTransport) FetchAllActiveTrips(ctx context.Context) (StreamResponse, error) {
@@ -160,6 +176,19 @@ func (t *JSONGetTransport) FetchStopMonitoring(ctx context.Context, stopCode str
 }
 
 func (t *JSONGetTransport) fetch(ctx context.Context, monitoringRef string) (StreamResponse, error) {
+	if t == nil {
+		return StreamResponse{}, errors.New("siri json_get: transport must not be nil")
+	}
+	if t.client == nil {
+		return StreamResponse{}, errors.New("siri json_get: http client must not be nil")
+	}
+	if t.endpoint == nil {
+		return StreamResponse{}, errors.New("siri json_get: endpoint must not be nil")
+	}
+	if ctx == nil {
+		return StreamResponse{}, errors.New("siri json_get: context must not be nil")
+	}
+
 	u := *t.endpoint
 	q := url.Values{}
 	q.Set("Key", t.apiKey)
@@ -169,20 +198,20 @@ func (t *JSONGetTransport) fetch(ctx context.Context, monitoringRef string) (Str
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
 	if err != nil {
-		return StreamResponse{}, fmt.Errorf("siri json_get: build request: %s", redactSecret(netbind.SafeError(err), t.apiKey))
+		return StreamResponse{}, fmt.Errorf("siri json_get: build request: %s", t.RedactSecrets(netbind.SafeError(err)))
 	}
 	req.Header.Set("Accept-Encoding", "gzip")
 
 	resp, err := t.client.Do(req)
 	if err != nil {
-		return StreamResponse{}, wrapRequestError(jsonGetTransportName, "request failed", err, t.apiKey)
+		return StreamResponse{}, wrapRequestError(jsonGetTransportName, "request failed", err, t.RedactSecrets)
 	}
 	fetchedAt := time.Now().UTC()
 
 	if resp.StatusCode != http.StatusOK {
 		drainErr := drainErrorBody(resp.Body)
 		closeErr := resp.Body.Close()
-		return StreamResponse{}, formatNonOKError(jsonGetTransportName, resp.StatusCode, "", drainErr, closeErr, t.apiKey)
+		return StreamResponse{}, formatNonOKError(jsonGetTransportName, resp.StatusCode, "", drainErr, closeErr, t.RedactSecrets)
 	}
 
 	return StreamResponse{

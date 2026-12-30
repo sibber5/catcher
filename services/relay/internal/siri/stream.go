@@ -16,7 +16,10 @@ import (
 	"sync"
 )
 
-const streamBufferSize = 32 << 10
+const (
+	streamBufferSize      = 32 << 10
+	minCompressedHeadroom = int64(256)
+)
 
 var (
 	// ErrPayloadTooLarge is returned when an input, compressed, or decompressed
@@ -191,16 +194,19 @@ func StreamPassThroughOrGzip(ctx context.Context, src io.Reader, srcEncoding str
 	return stats, nil
 }
 
-type boundedReadCloser struct {
+type boundedReader struct {
 	src   io.Reader
-	gz    *gzip.Reader
 	limit int64
 	read  int64
+	label string
 }
 
-func (b *boundedReadCloser) Read(p []byte) (int, error) {
+func (b *boundedReader) Read(p []byte) (int, error) {
 	if len(p) == 0 {
 		return 0, nil
+	}
+	if b.read > b.limit {
+		return 0, fmt.Errorf("%w: %s exceeded %d bytes", ErrPayloadTooLarge, b.label, b.limit)
 	}
 	remaining := b.limit - b.read
 	if remaining <= 0 {
@@ -208,7 +214,7 @@ func (b *boundedReadCloser) Read(p []byte) (int, error) {
 		n, err := b.src.Read(probe[:])
 		if n > 0 {
 			b.read += int64(n)
-			return 0, fmt.Errorf("%w: decompressed output exceeded %d bytes", ErrPayloadTooLarge, b.limit)
+			return 0, fmt.Errorf("%w: %s exceeded %d bytes", ErrPayloadTooLarge, b.label, b.limit)
 		}
 		if err != nil {
 			return 0, err
@@ -223,6 +229,15 @@ func (b *boundedReadCloser) Read(p []byte) (int, error) {
 	return n, err
 }
 
+type boundedReadCloser struct {
+	r  boundedReader
+	gz *gzip.Reader
+}
+
+func (b *boundedReadCloser) Read(p []byte) (int, error) {
+	return b.r.Read(p)
+}
+
 func (b *boundedReadCloser) Close() error {
 	if b.gz != nil {
 		return b.gz.Close()
@@ -230,9 +245,23 @@ func (b *boundedReadCloser) Close() error {
 	return nil
 }
 
+// maxCompressedInputBytes bounds compressed gzip input to maxDecompressedBytes
+// plus 1% deflate expansion overhead and 256 bytes of header/trailer headroom
+// (clamped to math.MaxInt64-1).
+func maxCompressedInputBytes(maxDecompressedBytes int64) int64 {
+	const maxLimit = int64(math.MaxInt64 - 1)
+	overhead := maxDecompressedBytes/100 + minCompressedHeadroom
+	if maxDecompressedBytes >= maxLimit-overhead {
+		return maxLimit
+	}
+	return maxDecompressedBytes + overhead
+}
+
 // OpenDecodedBody returns a bounded io.ReadCloser that optionally decompresses
-// gzip/x-gzip streams and fails with ErrPayloadTooLarge if decompressed output
-// exceeds maxDecompressedBytes. Callers retain ownership of closing r.
+// gzip/x-gzip streams and fails with ErrPayloadTooLarge if compressed input
+// exceeds maxDecompressedBytes plus 1% overhead and 256 bytes of headroom
+// (clamped to math.MaxInt64-1) or if decompressed output exceeds
+// maxDecompressedBytes. Callers retain ownership of closing r.
 func OpenDecodedBody(r io.Reader, contentEncoding string, maxDecompressedBytes int64) (io.ReadCloser, error) {
 	if r == nil {
 		return nil, errors.New("siri: reader must not be nil")
@@ -249,7 +278,12 @@ func OpenDecodedBody(r io.Reader, contentEncoding string, maxDecompressedBytes i
 	src := r
 	var gz *gzip.Reader
 	if isGzip {
-		gz, err = gzip.NewReader(r)
+		compressed := &boundedReader{
+			src:   r,
+			limit: maxCompressedInputBytes(maxDecompressedBytes),
+			label: "compressed input",
+		}
+		gz, err = gzip.NewReader(compressed)
 		if err != nil {
 			return nil, fmt.Errorf("siri: open gzip reader: %w", err)
 		}
@@ -257,8 +291,11 @@ func OpenDecodedBody(r io.Reader, contentEncoding string, maxDecompressedBytes i
 	}
 
 	return &boundedReadCloser{
-		src:   src,
-		gz:    gz,
-		limit: maxDecompressedBytes,
+		r: boundedReader{
+			src:   src,
+			limit: maxDecompressedBytes,
+			label: "decompressed output",
+		},
+		gz: gz,
 	}, nil
 }

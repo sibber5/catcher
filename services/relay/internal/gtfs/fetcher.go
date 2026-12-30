@@ -123,6 +123,9 @@ func NewFetcher(client *http.Client, primaryURL, fallbackURL string, threshold i
 // ConsecutivePrimaryFailures returns the current count of consecutive primary
 // fetch failures observed since the last primary success.
 func (f *Fetcher) ConsecutivePrimaryFailures() int {
+	if f == nil {
+		return 0
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return f.consecutiveFailures
@@ -135,6 +138,15 @@ func (f *Fetcher) ConsecutivePrimaryFailures() int {
 // deadlines, the next Fetch routes directly to fallbackURL before probing
 // primary again for recovery.
 func (f *Fetcher) Fetch(ctx context.Context, lastETag, lastModified string) (FetchResult, error) {
+	if f == nil {
+		return FetchResult{}, errors.New("gtfs: fetcher must not be nil")
+	}
+	if f.client == nil {
+		return FetchResult{}, errors.New("gtfs: http client must not be nil")
+	}
+	if strings.TrimSpace(f.primaryURL) == "" {
+		return FetchResult{}, errors.New("gtfs: primaryURL must not be empty")
+	}
 	if ctx == nil {
 		return FetchResult{}, errors.New("gtfs: context must not be nil")
 	}
@@ -291,7 +303,7 @@ func validateHTTPURL(rawURL, label string) (*url.URL, error) {
 		return nil, fmt.Errorf("gtfs: invalid %s: %s", label, netbind.SafeError(err))
 	}
 	scheme := strings.ToLower(u.Scheme)
-	if (scheme != "http" && scheme != "https") || u.Host == "" {
+	if (scheme != "http" && scheme != "https") || u.Host == "" || u.Hostname() == "" {
 		return nil, fmt.Errorf("gtfs: invalid %s: must be an http or https URL with host", label)
 	}
 	return u, nil
