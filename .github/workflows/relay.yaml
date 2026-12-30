@@ -40,11 +40,14 @@ jobs:
           MODULE="github.com/sibber5/catcher/services/relay"
           LDFLAGS="-s -w -X ${MODULE}/internal/version.Version=${VERSION} -X ${MODULE}/internal/version.Commit=${COMMIT} -X ${MODULE}/internal/version.BuildDate=${BUILD_DATE}"
           CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags "${LDFLAGS}" -o bin/catcher-relay-linux-arm64 ./cmd/catcher-relay
+          CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags "${LDFLAGS}" -o bin/spike1-probe-linux-arm64 ./cmd/spike1-probe
           CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags "${LDFLAGS}" -o bin/catcher-relay-linux-amd64 ./cmd/catcher-relay
-          file bin/catcher-relay-linux-arm64 bin/catcher-relay-linux-amd64
-          info="$(file bin/catcher-relay-linux-arm64)"
-          grep -q 'ELF.*ARM aarch64' <<< "${info}"
-          grep -q 'statically linked' <<< "${info}"
+          file bin/catcher-relay-linux-arm64 bin/spike1-probe-linux-arm64 bin/catcher-relay-linux-amd64
+          for bin in bin/catcher-relay-linux-arm64 bin/spike1-probe-linux-arm64; do
+            info="$(file "${bin}")"
+            grep -q 'ELF.*ARM aarch64' <<< "${info}"
+            grep -q 'statically linked' <<< "${info}"
+          done
           info="$(file bin/catcher-relay-linux-amd64)"
           grep -q 'ELF.*x86-64' <<< "${info}"
           grep -q 'statically linked' <<< "${info}"
