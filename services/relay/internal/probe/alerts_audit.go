@@ -144,5 +144,31 @@ func (r AlertsAuditReport) FormatMarkdown() string {
 			buf = fmt.Appendf(buf, "| `%s` | %d |\n", markdownCell(lang), r.Summary.LanguageCounts[lang])
 		}
 	}
+
+	if len(r.Summary.TranslationBlockCounts) > 0 || len(r.Summary.EmptyTranslationBlockCounts) > 0 {
+		seen := make(map[string]struct{}, len(r.Summary.TranslationBlockCounts)+len(r.Summary.EmptyTranslationBlockCounts))
+		for lang := range r.Summary.TranslationBlockCounts {
+			seen[lang] = struct{}{}
+		}
+		for lang := range r.Summary.EmptyTranslationBlockCounts {
+			seen[lang] = struct{}{}
+		}
+		langs := make([]string, 0, len(seen))
+		for lang := range seen {
+			langs = append(langs, lang)
+		}
+		slices.Sort(langs)
+		buf = fmt.Appendf(buf, "\n### Translation Blocks (Per-Alert Presence)\n\n| Language | Non-Empty Alerts | Empty-Only Alerts |\n| :--- | ---: | ---: |\n")
+		for _, lang := range langs {
+			pop := r.Summary.TranslationBlockCounts[lang]
+			emp := r.Summary.EmptyTranslationBlockCounts[lang]
+			if r.Summary.TotalAlerts > 0 {
+				pct := (float64(pop) / float64(r.Summary.TotalAlerts)) * 100
+				buf = fmt.Appendf(buf, "| `%s` | %d (%.1f%%) | %d |\n", markdownCell(lang), pop, pct, emp)
+			} else {
+				buf = fmt.Appendf(buf, "| `%s` | %d | %d |\n", markdownCell(lang), pop, emp)
+			}
+		}
+	}
 	return string(buf)
 }

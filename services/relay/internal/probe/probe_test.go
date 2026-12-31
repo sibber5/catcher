@@ -570,6 +570,8 @@ func TestRunAlertsAudit_ReturnsSummaryAndFixtures(t *testing.T) {
 					HeaderText: &gtfsrt.TranslatedString{
 						Translation: []*gtfsrt.TranslatedString_Translation{
 							{Text: new("עיכוב בקו 480 לפרטים 050-1234567"), Language: new("he")},
+							{Text: new("تأخير على خط 480"), Language: new("ar")},
+							{Text: new(""), Language: new("en")},
 						},
 					},
 					DescriptionText: &gtfsrt.TranslatedString{
@@ -650,6 +652,20 @@ func TestRunAlertsAudit_ReturnsSummaryAndFixtures(t *testing.T) {
 	wantTokenRow := fmt.Sprintf("| Estimated Daily Tokens | %d |", report.EstimatedDailyTokens)
 	if !strings.Contains(md, wantTokenRow) {
 		t.Errorf("FormatMarkdown() missing %q:\n%s", wantTokenRow, md)
+	}
+	if report.Summary.TranslationBlockCounts["ar"] != 1 || report.Summary.EmptyTranslationBlockCounts["en"] != 1 {
+		t.Errorf("unexpected translation block counts: populated=%+v empty=%+v",
+			report.Summary.TranslationBlockCounts, report.Summary.EmptyTranslationBlockCounts)
+	}
+	for _, wantSub := range []string{
+		"### Translation Blocks (Per-Alert Presence)",
+		"| `ar` | 1 (50.0%) | 0 |",
+		"| `en` | 1 (50.0%) | 1 |",
+		"| `he` | 1 (50.0%) | 0 |",
+	} {
+		if !strings.Contains(md, wantSub) {
+			t.Errorf("FormatMarkdown() missing %q:\n%s", wantSub, md)
+		}
 	}
 }
 
@@ -3163,7 +3179,17 @@ func TestRunAlertsAudit_JSONUsesSnakeCaseKeys(t *testing.T) {
 			t.Errorf("summary JSON key %q is not snake_case", k)
 		}
 	}
-	for _, wantKey := range []string{"total_alerts", "unique_alerts", "with_route_id", "missing_route_id", "pct_text_only", "language_counts", "feed_timestamp"} {
+	for _, wantKey := range []string{
+		"total_alerts",
+		"unique_alerts",
+		"with_route_id",
+		"missing_route_id",
+		"pct_text_only",
+		"language_counts",
+		"translation_block_counts",
+		"empty_translation_block_counts",
+		"feed_timestamp",
+	} {
 		if _, exists := summaryObj[wantKey]; !exists {
 			t.Errorf("summary JSON missing key %q: %s", wantKey, string(rawReport))
 		}

@@ -36,22 +36,24 @@ var (
 // AuditSummary reports GTFS-RT Service Alerts informed_entity completeness
 // statistics and language breakdown for a single feed snapshot.
 type AuditSummary struct {
-	TotalAlerts             int            `json:"total_alerts"`
-	UniqueAlerts            int            `json:"unique_alerts"`
-	WithRouteID             int            `json:"with_route_id"`
-	WithStopID              int            `json:"with_stop_id"`
-	WithAgencyID            int            `json:"with_agency_id"`
-	WithTripID              int            `json:"with_trip_id"`
-	MissingRouteID          int            `json:"missing_route_id"`
-	MissingStopID           int            `json:"missing_stop_id"`
-	UniqueMissingRouteID    int            `json:"unique_missing_route_id"`
-	UniqueMissingStopID     int            `json:"unique_missing_stop_id"`
-	MissingBothRouteAndStop int            `json:"missing_both_route_and_stop"`
-	PctMissingRouteID       float64        `json:"pct_missing_route_id"`
-	PctMissingStopID        float64        `json:"pct_missing_stop_id"`
-	PctTextOnly             float64        `json:"pct_text_only"`
-	LanguageCounts          map[string]int `json:"language_counts"`
-	FeedTimestamp           uint64         `json:"feed_timestamp"`
+	TotalAlerts                 int            `json:"total_alerts"`
+	UniqueAlerts                int            `json:"unique_alerts"`
+	WithRouteID                 int            `json:"with_route_id"`
+	WithStopID                  int            `json:"with_stop_id"`
+	WithAgencyID                int            `json:"with_agency_id"`
+	WithTripID                  int            `json:"with_trip_id"`
+	MissingRouteID              int            `json:"missing_route_id"`
+	MissingStopID               int            `json:"missing_stop_id"`
+	UniqueMissingRouteID        int            `json:"unique_missing_route_id"`
+	UniqueMissingStopID         int            `json:"unique_missing_stop_id"`
+	MissingBothRouteAndStop     int            `json:"missing_both_route_and_stop"`
+	PctMissingRouteID           float64        `json:"pct_missing_route_id"`
+	PctMissingStopID            float64        `json:"pct_missing_stop_id"`
+	PctTextOnly                 float64        `json:"pct_text_only"`
+	LanguageCounts              map[string]int `json:"language_counts"`
+	TranslationBlockCounts      map[string]int `json:"translation_block_counts"`
+	EmptyTranslationBlockCounts map[string]int `json:"empty_translation_block_counts"`
+	FeedTimestamp               uint64         `json:"feed_timestamp"`
 }
 
 // SanitizedAlert represents a PII-scrubbed GTFS-RT Service Alert fixture.
@@ -73,7 +75,8 @@ type SanitizedAlert struct {
 // informed_entity completeness and language metrics, scrubs phone numbers and
 // email addresses from alert text, and exports up to maxFixtures unique alert
 // fixtures (defaulting to DefaultMaxFixtures when maxFixtures == 0, prioritizing
-// Hebrew alerts).
+// canonical Hebrew MOT alerts while preserving a bounded slice for Arabic-only
+// alerts when present).
 func AuditFeed(rawProtobuf []byte, maxFixtures int) (AuditSummary, []SanitizedAlert, error) {
 	if maxFixtures < 0 {
 		return AuditSummary{}, nil, errors.New("alerts: maxFixtures must not be negative")
@@ -88,8 +91,10 @@ func AuditFeed(rawProtobuf []byte, maxFixtures int) (AuditSummary, []SanitizedAl
 	}
 
 	summary := AuditSummary{
-		LanguageCounts: make(map[string]int),
-		FeedTimestamp:  feed.GetHeader().GetTimestamp(),
+		LanguageCounts:              make(map[string]int),
+		TranslationBlockCounts:      make(map[string]int),
+		EmptyTranslationBlockCounts: make(map[string]int),
+		FeedTimestamp:               feed.GetHeader().GetTimestamp(),
 	}
 
 	seenHashes := make(map[[32]byte]struct{})
@@ -97,6 +102,7 @@ func AuditFeed(rawProtobuf []byte, maxFixtures int) (AuditSummary, []SanitizedAl
 	seenMissingStopHashes := make(map[[32]byte]struct{})
 	capHint := min(maxFixtures, len(feed.GetEntity()))
 	hebrewFixtures := make([]SanitizedAlert, 0, capHint)
+	arabicFixtures := make([]SanitizedAlert, 0, capHint)
 	otherFixtures := make([]SanitizedAlert, 0, capHint)
 
 	for _, entity := range feed.GetEntity() {
@@ -137,6 +143,13 @@ func AuditFeed(rawProtobuf []byte, maxFixtures int) (AuditSummary, []SanitizedAl
 		headerRaw, headerLang := extractPreferredTranslation(alert.GetHeaderText())
 		descRaw, descLang := extractPreferredTranslation(alert.GetDescriptionText())
 
+		recordTranslationBlocks(
+			alert.GetHeaderText(),
+			alert.GetDescriptionText(),
+			summary.TranslationBlockCounts,
+			summary.EmptyTranslationBlockCounts,
+		)
+
 		headerScrubbed := scrubPII(headerRaw)
 		descScrubbed := scrubPII(descRaw)
 		lang := classifyLanguage(headerScrubbed, descScrubbed, headerLang, descLang)
@@ -175,12 +188,19 @@ func AuditFeed(rawProtobuf []byte, maxFixtures int) (AuditSummary, []SanitizedAl
 			SeverityLevel:   alert.GetSeverityLevel().String(),
 		}
 
-		if lang == langHebrew {
+		switch lang {
+		case langHebrew:
 			if len(hebrewFixtures) < maxFixtures {
 				hebrewFixtures = append(hebrewFixtures, fixture)
 			}
-		} else if len(otherFixtures) < maxFixtures {
-			otherFixtures = append(otherFixtures, fixture)
+		case langArabic:
+			if len(arabicFixtures) < maxFixtures {
+				arabicFixtures = append(arabicFixtures, fixture)
+			}
+		default:
+			if len(otherFixtures) < maxFixtures {
+				otherFixtures = append(otherFixtures, fixture)
+			}
 		}
 	}
 
@@ -191,7 +211,7 @@ func AuditFeed(rawProtobuf []byte, maxFixtures int) (AuditSummary, []SanitizedAl
 		summary.PctTextOnly = (float64(summary.MissingBothRouteAndStop) / total) * 100
 	}
 
-	fixtures := combineFixtures(hebrewFixtures, otherFixtures, maxFixtures)
+	fixtures := combineFixtures(hebrewFixtures, arabicFixtures, otherFixtures, maxFixtures)
 	return summary, fixtures, nil
 }
 
@@ -287,6 +307,46 @@ func extractPreferredTranslation(ts *gtfs.TranslatedString) (text, declaredLang 
 		}
 	}
 	return text, declaredLang
+}
+
+func recordTranslationBlocks(header, desc *gtfs.TranslatedString, populated, empty map[string]int) {
+	var nonEmpty, emptyOnly map[string]struct{}
+
+	for _, ts := range [...]*gtfs.TranslatedString{header, desc} {
+		for _, tr := range ts.GetTranslation() {
+			if tr == nil {
+				continue
+			}
+			langTag := normalizeLanguageTag(tr.GetLanguage())
+			candidate := strings.TrimSpace(tr.GetText())
+			if candidate != "" {
+				if langTag == "" {
+					langTag = classifyLanguage(scrubPII(candidate), "", "", "")
+				}
+				if nonEmpty == nil {
+					nonEmpty = make(map[string]struct{}, 3)
+				}
+				nonEmpty[langTag] = struct{}{}
+				continue
+			}
+			if langTag == "" {
+				langTag = langOther
+			}
+			if emptyOnly == nil {
+				emptyOnly = make(map[string]struct{}, 3)
+			}
+			emptyOnly[langTag] = struct{}{}
+		}
+	}
+
+	for lang := range nonEmpty {
+		populated[lang]++
+	}
+	for lang := range emptyOnly {
+		if _, hasNonEmpty := nonEmpty[lang]; !hasNonEmpty {
+			empty[lang]++
+		}
+	}
 }
 
 func translationPriority(langTag, text string) int {
@@ -395,14 +455,28 @@ func normalizeForHash(headerText, descText string) string {
 	return h + "\n" + d
 }
 
-func combineFixtures(hebrewFixtures, otherFixtures []SanitizedAlert, maxFixtures int) []SanitizedAlert {
-	totalCap := min(len(hebrewFixtures)+len(otherFixtures), maxFixtures)
+func combineFixtures(hebrewFixtures, arabicFixtures, otherFixtures []SanitizedAlert, maxFixtures int) []SanitizedAlert {
+	totalCap := min(len(hebrewFixtures)+len(arabicFixtures)+len(otherFixtures), maxFixtures)
 	out := make([]SanitizedAlert, 0, totalCap)
-	for _, f := range hebrewFixtures {
-		if len(out) >= maxFixtures {
-			break
-		}
-		out = append(out, f)
+
+	// Reserve a bounded slice for Arabic-only (Hebrew-absent) alerts when present
+	// so they are not starved out by >= maxFixtures Hebrew alerts.
+	reservedArabic := 0
+	if len(arabicFixtures) > 0 && maxFixtures > 1 {
+		reservedArabic = min(len(arabicFixtures), max(1, maxFixtures/5))
+	}
+	hebrewLimit := maxFixtures - reservedArabic
+
+	heIdx := 0
+	for ; heIdx < len(hebrewFixtures) && len(out) < hebrewLimit; heIdx++ {
+		out = append(out, hebrewFixtures[heIdx])
+	}
+	arIdx := 0
+	for ; arIdx < len(arabicFixtures) && len(out) < maxFixtures; arIdx++ {
+		out = append(out, arabicFixtures[arIdx])
+	}
+	for ; heIdx < len(hebrewFixtures) && len(out) < maxFixtures; heIdx++ {
+		out = append(out, hebrewFixtures[heIdx])
 	}
 	for _, f := range otherFixtures {
 		if len(out) >= maxFixtures {

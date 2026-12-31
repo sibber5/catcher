@@ -39,7 +39,7 @@ Review the official `טופס קבלת מידע בזמן אמת SIRI SM` agreeme
 | :--- | :---: | :---: | :---: | :--- |
 | **(a) Derived Aggregate Quantiles Persistence:** Agreement permits persisting derived aggregate arrival-time quantiles (`p10`/`p20` earliness, `p50`/`p80`/`p90`/`p95` lateness) in Catcher's app-only backend for v1, with **zero public raw-feed redistribution** | `[ ]` | `[ ]` | `[ ]` | `<CLAUSE_REF_AND_NOTES>` |
 | **(b) Crowdsourced GPS Fusion:** Agreement permits fusing MOT live `SIRI-SM` positions with anonymized crowdsourced rider GPS pings (`k >= 2` corroboration, plus gated `k = 1` delayed rollup) | `[ ]` | `[ ]` | `[ ]` | `<CLAUSE_REF_AND_NOTES>` |
-| **(c) Mandatory MOT Attribution & No-Endorsement:** Exact required Ministry of Transport attribution and no-endorsement disclaimer text is captured for the app UI and documentation | `[ ]` | `[ ]` | `[ ]` | `<ATTRIBUTION_TEXT_AND_PLACEMENT>` |
+| **(c) Mandatory MOT Attribution & No-Endorsement:** Exact required Ministry of Transport attribution and no-endorsement disclaimer text is captured for the app UI and documentation (covering English, Arabic, and Hebrew where officially published/applicable) | `[ ]` | `[ ]` | `[ ]` | `<ATTRIBUTION_TEXT_AND_PLACEMENT>` |
 | **(d) Legal Escalation Trigger:** If **any** clause in (a), (b), or (c) is ambiguous or restrictive, halt live MOT ingestion and escalate to formal legal review before signing or enabling `catcher-relay` against production MOT endpoints | `[ ]` | `[ ]` | `[ ]` | `<ESCALATION_DECISION>` |
 
 **Legal Checklist Reviewer & Date:** `<MAINTAINER_NAME>` — `<REVIEW_DATE>`
@@ -210,6 +210,17 @@ Allowed values for `live_feed_status`: `live_siri` | `stop_monitoring_poll` | `s
 | **Conditional `304 Not Modified` Support** | `<true/false>` | `ConditionalCheckAttempted=<true/false>`, `ConditionalStatusCode=<304/...>` |
 | **Mobility Database Fallback Reachability** | `<true/false>` | `FallbackAttempted=<true/false>`, `FallbackStatusCode=<200/...>`, `FallbackDurationMs=<ms>`, `FallbackBytes=<bytes>` *(production relay invokes fallback only after 3 consecutive primary failures)* |
 
+#### Static GTFS `translations.txt` Schema & `ar` / `en` Coverage Spot-Check
+
+Inspect `translations.txt` inside the downloaded `israel-public-transportation.zip` to lock `catcher-compiler` (Spike #2) and `il_mot_stops` search ETL (Spike #3) against the live MOT schema:
+
+| Check | Observed Value | Notes |
+| :--- | :--- | :--- |
+| **`translations.txt` Presence & Schema Variant** | `[ ] Present` (`[ ] Standard table_name/field_name/record_id` / `[ ] Legacy trans_id/lang`) | Verify whether `trans_id` matches raw Hebrew field values (`stop_name`, `route_long_name`, `agency_name`, `trip_headsign`) or entity IDs |
+| **Observed Language Tags & Casing** | `<e.g., AR / EN / HE or ar / en / he>` | Confirm case-normalization requirements in `catcher-compiler` |
+| **Non-Empty `ar` Coverage (`stops` / `routes` / `agencies` / `trip_headsign`)** | `<XX%> / <XX%> / <XX%> / <XX%>` | Calibrates native Arabic display & `il_mot_stops` Arabic search recall |
+| **Non-Empty `en` Coverage (`stops` / `routes` / `agencies` / `trip_headsign`)** | `<XX%> / <XX%> / <XX%> / <XX%>` | Calibrates English v1 display & fallback frequency |
+
 ### 4.4 Maintainer Sign-Off — v1 Israel Live-Coverage Acceptance Policy
 
 Select **one** decision before locking v1 Israel live milestones:
@@ -250,10 +261,12 @@ spike1-probe alerts-audit \
 | Missing `stop_id` (`MissingStopID` / `PctMissingStopID`) | `<N>` (`<XX.X>%`) | Raw alerts missing `stop_id` |
 | Unique Missing `stop_id` (`Summary.UniqueMissingStopID`) | `<N>` | Deduplicated alerts missing stop-level selectors |
 | Text-Only Alerts (`MissingBothRouteAndStop` / `PctTextOnly`) | `<N>` (`<XX.X>%`) | Alerts missing both `route_id` and `stop_id` |
-| Language Mix (`LanguageCounts` — Hebrew `he`) | `<N>` (`<XX.X>%`) | — |
-| Language Mix (`LanguageCounts` — Arabic `ar`) | `<N>` (`<XX.X>%`) | — |
-| Language Mix (`LanguageCounts` — English `en`) | `<N>` (`<XX.X>%`) | — |
-| Language Mix (`LanguageCounts` — Other / Unknown) | `<N>` (`<XX.X>%`) | — |
+| Canonical Language Mix (`LanguageCounts` — Hebrew `he`) | `<N>` (`<XX.X>%`) | Primary canonical text selected by `alerts-audit` (`he` prioritized first per MOT ICD) |
+| Canonical Language Mix (`LanguageCounts` — Arabic `ar`) | `<N>` (`<XX.X>%`) | Arabic-only / Hebrew-absent alerts |
+| Canonical Language Mix (`LanguageCounts` — English `en`) | `<N>` (`<XX.X>%`) | English-only / Hebrew-absent alerts |
+| Canonical Language Mix (`LanguageCounts` — Other / Unknown) | `<N>` (`<XX.X>%`) | — |
+| Non-Empty Optional `Translation` Blocks (`Summary.TranslationBlockCounts` — `ar` / `en`) | `<ar: N (XX.X%) / en: N (XX.X%)>` | Per-alert non-empty `ar`/`en` `Translation` blocks emitted alongside `he` (calibrates native display coverage; does not multiply LLM parse calls) |
+| Empty-Only `Translation` Placeholders (`Summary.EmptyTranslationBlockCounts` — `ar` / `en`) | `<ar: N / en: N>` | Alerts carrying empty/whitespace-only `""` `ar`/`en` blocks per MOT ICD v2.1+ with no populated text for that language |
 | `EstimatedDailyAlerts` | `<N>` | — |
 | `EstimatedDailyLLMParseCalls` | `<N>` | Secondary safety cap `<= 500/day` |
 | `EstimatedDailyTokens` | `<N>` | — |
@@ -261,4 +274,4 @@ spike1-probe alerts-audit \
 
 ### 5.2 Spike #7 Fixture Export Confirmation
 
-- `[ ]` **30 Sanitized Real Hebrew Alerts Exported:** Confirmed `FixturesExported = 30` written to `hebrew_alerts_30.json` with PII scrubbed (stored outside tracked repo paths if raw external payloads require isolation, or sanitized per Spike #7 fixtures policy) for Gemini 3.5 Flash-Lite (`thinkingLevel: "MINIMAL"`) schema evaluation in Spike #7.
+- `[ ]` **30 Sanitized Real Canonical Alerts Exported:** Confirmed `FixturesExported = 30` written to `hebrew_alerts_30.json` with PII scrubbed (stored outside tracked repo paths if raw external payloads require isolation, or sanitized per Spike #7 fixtures policy) for Gemini 3.5 Flash-Lite (`thinkingLevel: "MINIMAL"`) schema evaluation in Spike #7. *(Intentionally focused on canonical Hebrew MOT alerts—plus any Arabic-only alerts if present—because upstream MOT alerts mandate Hebrew and optional `ar`/`en` `Translation` blocks are preserved verbatim for display without duplicate LLM parsing or machine translation.)*

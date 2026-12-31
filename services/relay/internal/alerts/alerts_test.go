@@ -1025,6 +1025,8 @@ func TestAuditFeed_JSONUsesSnakeCaseKeys(t *testing.T) {
 		"pct_missing_stop_id",
 		"pct_text_only",
 		"language_counts",
+		"translation_block_counts",
+		"empty_translation_block_counts",
 		"feed_timestamp",
 	} {
 		if _, ok := summaryMap[wantKey]; !ok {
@@ -1080,5 +1082,146 @@ func TestAuditFeed_JSONUsesSnakeCaseKeys(t *testing.T) {
 	}
 	if len(decodedFixtures) != 1 || decodedFixtures[0].ID != "json-check-1" || decodedFixtures[0].SeverityLevel != "WARNING" {
 		t.Errorf("SanitizedAlert round-trip mismatch: %+v", decodedFixtures)
+	}
+}
+
+func TestAuditFeed_CountsNonEmptyAndEmptyTranslationBlocksPerAlert(t *testing.T) {
+	t.Parallel()
+
+	raw := mustMarshalFeed(t, 1735426000, []*gtfs.FeedEntity{
+		{
+			// Alert 1: Hebrew header + description, populated Arabic header (empty Arabic desc),
+			// and empty/whitespace-only English placeholders (MOT ICD v2.1+ pattern).
+			Id: new("multilingual-1"),
+			Alert: &gtfs.Alert{
+				HeaderText: &gtfs.TranslatedString{
+					Translation: []*gtfs.TranslatedString_Translation{
+						{Language: new("HE"), Text: new("שינוי מסלול בקו 480")},
+						{Language: new("AR"), Text: new("تغيير المسار على خط 480")},
+						{Language: new("en"), Text: new("   ")},
+					},
+				},
+				DescriptionText: &gtfs.TranslatedString{
+					Translation: []*gtfs.TranslatedString_Translation{
+						{Language: new("he"), Text: new("עבודות תשתית")},
+						{Language: new("ar-IL"), Text: new("")},
+						{Language: new("en"), Text: new("")},
+					},
+				},
+			},
+		},
+		{
+			// Alert 2: Hebrew + English populated, empty Arabic placeholder.
+			Id: new("multilingual-2"),
+			Alert: &gtfs.Alert{
+				HeaderText: &gtfs.TranslatedString{
+					Translation: []*gtfs.TranslatedString_Translation{
+						{Language: new("iw"), Text: new("עיכובים בקו 5")},
+						{Language: new("ar"), Text: new("")},
+						{Language: new("en-US"), Text: new("Delays on line 5")},
+					},
+				},
+			},
+		},
+		{
+			// Alert 3: Untagged Arabic text and untagged empty block.
+			Id: new("untagged-ar"),
+			Alert: &gtfs.Alert{
+				HeaderText: &gtfs.TranslatedString{
+					Translation: []*gtfs.TranslatedString_Translation{
+						{Text: new("إلغاء مؤقت للرحلات")},
+						{Text: new("  ")},
+					},
+				},
+			},
+		},
+	})
+
+	summary, _, err := alerts.AuditFeed(raw, 10)
+	if err != nil {
+		t.Fatalf("AuditFeed() error = %v", err)
+	}
+
+	// Canonical LanguageCounts still picks Hebrew first when present.
+	if summary.LanguageCounts["he"] != 2 || summary.LanguageCounts["ar"] != 1 {
+		t.Errorf("LanguageCounts = %+v, want he:2 ar:1", summary.LanguageCounts)
+	}
+
+	// Non-empty TranslationBlockCounts counts per-alert presence across all languages.
+	if summary.TranslationBlockCounts["he"] != 2 {
+		t.Errorf("TranslationBlockCounts[he] = %d, want 2", summary.TranslationBlockCounts["he"])
+	}
+	if summary.TranslationBlockCounts["ar"] != 2 {
+		t.Errorf("TranslationBlockCounts[ar] = %d, want 2", summary.TranslationBlockCounts["ar"])
+	}
+	if summary.TranslationBlockCounts["en"] != 1 {
+		t.Errorf("TranslationBlockCounts[en] = %d, want 1", summary.TranslationBlockCounts["en"])
+	}
+
+	// EmptyTranslationBlockCounts counts only alerts where a declared language has
+	// empty/whitespace-only block(s) and zero non-empty blocks for that language.
+	if summary.EmptyTranslationBlockCounts["ar"] != 1 {
+		t.Errorf("EmptyTranslationBlockCounts[ar] = %d, want 1", summary.EmptyTranslationBlockCounts["ar"])
+	}
+	if summary.EmptyTranslationBlockCounts["en"] != 1 {
+		t.Errorf("EmptyTranslationBlockCounts[en] = %d, want 1", summary.EmptyTranslationBlockCounts["en"])
+	}
+	if summary.EmptyTranslationBlockCounts["he"] != 0 {
+		t.Errorf("EmptyTranslationBlockCounts[he] = %d, want 0", summary.EmptyTranslationBlockCounts["he"])
+	}
+	if summary.EmptyTranslationBlockCounts["other"] != 1 {
+		t.Errorf("EmptyTranslationBlockCounts[other] = %d, want 1", summary.EmptyTranslationBlockCounts["other"])
+	}
+}
+
+func TestAuditFeed_PreservesArabicOnlyFixturesAlongsideFullHebrewSet(t *testing.T) {
+	t.Parallel()
+
+	entities := make([]*gtfs.FeedEntity, 0, 12)
+	for i := range 10 {
+		entities = append(entities, &gtfs.FeedEntity{
+			Id: new(fmt.Sprintf("he-%d", i)),
+			Alert: &gtfs.Alert{
+				HeaderText: &gtfs.TranslatedString{
+					Translation: []*gtfs.TranslatedString_Translation{
+						{Language: new("he"), Text: new(fmt.Sprintf("שינוי מסלול בקו %d", 100+i))},
+					},
+				},
+			},
+		})
+	}
+	for i := range 2 {
+		entities = append(entities, &gtfs.FeedEntity{
+			Id: new(fmt.Sprintf("ar-only-%d", i)),
+			Alert: &gtfs.Alert{
+				HeaderText: &gtfs.TranslatedString{
+					Translation: []*gtfs.TranslatedString_Translation{
+						{Language: new("ar"), Text: new(fmt.Sprintf("إلغاء مؤقت على خط %d", 200+i))},
+					},
+				},
+			},
+		})
+	}
+
+	raw := mustMarshalFeed(t, 1735427000, entities)
+	_, fixtures, err := alerts.AuditFeed(raw, 5)
+	if err != nil {
+		t.Fatalf("AuditFeed() error = %v", err)
+	}
+	if len(fixtures) != 5 {
+		t.Fatalf("len(fixtures) = %d, want 5", len(fixtures))
+	}
+
+	var heCount, arCount int
+	for _, f := range fixtures {
+		switch f.Language {
+		case "he":
+			heCount++
+		case "ar":
+			arCount++
+		}
+	}
+	if heCount != 4 || arCount != 1 {
+		t.Errorf("fixture language mix = he:%d ar:%d, want he:4 ar:1", heCount, arCount)
 	}
 }
